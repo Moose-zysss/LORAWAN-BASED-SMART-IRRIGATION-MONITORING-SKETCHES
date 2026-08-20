@@ -1,0 +1,30 @@
+# IDE
+.vscode/
+.idea/
+.vs/
+
+# Build files
+build/
+.tmp/
+out/
+
+# Compiled files
+*.hex
+*.bin
+*.elf
+*.eep
+*.map
+
+# Logs
+*.log
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Secrets
+.env
+credentials.h
+secrets.h
+
+libraries/
