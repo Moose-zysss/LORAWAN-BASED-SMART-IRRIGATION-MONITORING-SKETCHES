@@ -1,8 +1,28 @@
-#include <heltec.h>
-#include <LoRa.h>
+// =============================================
+// Use standard LoRa library + Heltec display (without heltec.h)
+// =============================================
 
+#include <Wire.h>                // I2C for OLED
+#include <SSD1306Wire.h>         // Heltec's display driver
+#include <OLEDDisplay.h>         // Heltec's display base
+#include <LoRa.h>                // Standard LoRa library (Sandeep Mistry)
+
+// ===== LoRa Configuration =====
 #define LORA_FREQUENCY   868E6
 #define LORA_SYNC_WORD   0xF3
+
+// Heltec WiFi LoRa 32 (V2) pinout
+#define LORA_SS   18
+#define LORA_RST  14
+#define LORA_DIO0 26
+
+// OLED I2C pins (Heltec V2)
+#define OLED_SDA  21
+#define OLED_SCL  22
+#define OLED_ADDR 0x3C
+
+// ===== Display object =====
+SSD1306Wire display(OLED_ADDR, OLED_SDA, OLED_SCL);
 
 // ===== LoRa Payload (must match gateway) =====
 struct LoRaPayload {
@@ -16,49 +36,49 @@ struct LoRaPayload {
 
 LoRaPayload receivedPayload;
 
-// ===== OLED Display =====
+// ===== OLED Display update =====
 void updateDisplay() {
-  Heltec.display->clear();
-  Heltec.display->setTextAlignment(TEXT_ALIGN_LEFT);
-  Heltec.display->setFont(ArialMT_Plain_16);
-  Heltec.display->drawString(0, 0, "Remote");
-  Heltec.display->drawHorizontalLine(0, 16, 128);
+  display.clear();
+  display.setTextAlignment(TEXT_ALIGN_LEFT);
+  display.setFont(ArialMT_Plain_16);
+  display.drawString(0, 0, "Remote");
+  display.drawHorizontalLine(0, 16, 128);
 
-  Heltec.display->setFont(ArialMT_Plain_10);
+  display.setFont(ArialMT_Plain_10);
   int yStart = 22;
   int lineHeight = 14;
 
   // Sensor 1
-  Heltec.display->drawString(0, yStart, "S1");
+  display.drawString(0, yStart, "S1");
   if (receivedPayload.sensor1_moisture != 0xFF) {
-    Heltec.display->drawString(18, yStart, String(receivedPayload.sensor1_moisture) + "%");
-    Heltec.display->drawString(70, yStart, "Seq:" + String(receivedPayload.sensor1_seq));
+    display.drawString(18, yStart, String(receivedPayload.sensor1_moisture) + "%");
+    display.drawString(70, yStart, "Seq:" + String(receivedPayload.sensor1_seq));
   } else {
-    Heltec.display->drawString(18, yStart, "--%");
-    Heltec.display->drawString(70, yStart, "Seq:--");
+    display.drawString(18, yStart, "--%");
+    display.drawString(70, yStart, "Seq:--");
   }
 
   // Sensor 2
-  Heltec.display->drawString(0, yStart + lineHeight, "S2");
+  display.drawString(0, yStart + lineHeight, "S2");
   if (receivedPayload.sensor2_moisture != 0xFF) {
-    Heltec.display->drawString(18, yStart + lineHeight, String(receivedPayload.sensor2_moisture) + "%");
-    Heltec.display->drawString(70, yStart + lineHeight, "Seq:" + String(receivedPayload.sensor2_seq));
+    display.drawString(18, yStart + lineHeight, String(receivedPayload.sensor2_moisture) + "%");
+    display.drawString(70, yStart + lineHeight, "Seq:" + String(receivedPayload.sensor2_seq));
   } else {
-    Heltec.display->drawString(18, yStart + lineHeight, "--%");
-    Heltec.display->drawString(70, yStart + lineHeight, "Seq:--");
+    display.drawString(18, yStart + lineHeight, "--%");
+    display.drawString(70, yStart + lineHeight, "Seq:--");
   }
 
   // Sensor 3
-  Heltec.display->drawString(0, yStart + 2*lineHeight, "S3");
+  display.drawString(0, yStart + 2*lineHeight, "S3");
   if (receivedPayload.sensor3_moisture != 0xFF) {
-    Heltec.display->drawString(18, yStart + 2*lineHeight, String(receivedPayload.sensor3_moisture) + "%");
-    Heltec.display->drawString(70, yStart + 2*lineHeight, "Seq:" + String(receivedPayload.sensor3_seq));
+    display.drawString(18, yStart + 2*lineHeight, String(receivedPayload.sensor3_moisture) + "%");
+    display.drawString(70, yStart + 2*lineHeight, "Seq:" + String(receivedPayload.sensor3_seq));
   } else {
-    Heltec.display->drawString(18, yStart + 2*lineHeight, "--%");
-    Heltec.display->drawString(70, yStart + 2*lineHeight, "Seq:--");
+    display.drawString(18, yStart + 2*lineHeight, "--%");
+    display.drawString(70, yStart + 2*lineHeight, "Seq:--");
   }
 
-  Heltec.display->display();
+  display.display();
 }
 
 void setup() {
@@ -66,20 +86,26 @@ void setup() {
   delay(1000);
   Serial.println("\n[BOOT] Remote LoRa Receiver");
 
-  // Initialize display and LoRa
-  Heltec.begin(true /*Display*/, true /*LoRa*/, true /*Serial*/, true /*PABOOST*/, LORA_FREQUENCY);
-  Heltec.display->flipScreenVertically();
-  Heltec.display->clear();
-  Heltec.display->drawString(0, 0, "Remote");
-  Heltec.display->display();
+  // ----- Initialise OLED (no Heltec.begin) -----
+  display.init();
+  display.flipScreenVertically();
+  display.clear();
+  display.drawString(0, 0, "Remote");
+  display.display();
 
-  // Configure LoRa
+  // ----- Initialise LoRa with standard library -----
+  LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(LORA_FREQUENCY)) {
+    Serial.println("LoRa init failed!");
+    while (1);
+  }
   LoRa.setSyncWord(LORA_SYNC_WORD);
   LoRa.setSpreadingFactor(12);
   LoRa.enableCrc();
 
   Serial.println("LoRa receiver ready");
-  // Initialize payload to "no data"
+
+  // Set initial "no data" state
   receivedPayload.sensor1_moisture = 0xFF;
   receivedPayload.sensor2_moisture = 0xFF;
   receivedPayload.sensor3_moisture = 0xFF;

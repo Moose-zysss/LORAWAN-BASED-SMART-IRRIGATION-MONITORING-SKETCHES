@@ -1,9 +1,9 @@
 
-#include "HT_SSD1306Wire.h"
+#include "heltec.h"
 #include "Arduino.h"
 
 //rotate only for GEOMETRY_128_64
-static SSD1306Wire  display(0x3c, 500000, SDA_OLED, SCL_OLED, GEOMETRY_128_64, RST_OLED); // addr , freq , i2c group , resolution , rst
+ SSD1306Wire display(0x3c, SDA_OLED, SCL_OLED, RST_OLED);
 
 void VextON(void)
 {

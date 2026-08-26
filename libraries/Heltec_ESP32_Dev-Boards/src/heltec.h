@@ -12,42 +12,37 @@
 #define Class_Wifi_Kit
 #endif
 
-#if defined( WIFI_LORA_32 ) || defined( WIFI_LORA_32_V2 ) || defined( WIFI_LORA_32_V3 )|| defined( WIFI_LORA_32_V4 )
-#define Class_WIFI_LORA
+#if defined( WIFI_LoRa_32 ) || defined( WIFI_LoRa_32_V2 ) || defined( WIFI_LoRa_32_V3 )
+#define Class_Wifi_LoRa
 #endif
 
-#if defined( WIRELESS_STICK ) || defined( WIRELESS_STICK_LITE ) || defined( WIRELESS_STICK_V3 ) || defined( WIRELESS_STICK_LITE_V3 )
-#define Class_WIRELESS_STICK
+#if defined( Wireless_Stick ) || defined( Wireless_Stick_Lite ) || defined( Wireless_Stick_V3 ) || defined( Wireless_Stick_Lite_V3 )
+#define Class_Wireless_Stick
 #endif
 
 
 /* Define board capabilities */
-#if defined( Class_Wifi_Kit ) || defined( Class_WIFI_LORA ) || defined( Class_WIRELESS_STICK ) || defined( WIRELESS_BRIDGE )
+#if defined( Class_Wifi_Kit ) || defined( Class_Wifi_LoRa ) || defined( Class_Wireless_Stick ) || defined( Wireless_Bridge )
 #define Heltec_Wifi
 #endif
 
-#if defined( Class_WIFI_LORA ) || defined( Class_WIRELESS_STICK ) || defined( WIRELESS_BRIDGE )
+#if defined( Class_Wifi_LoRa ) || defined( Class_Wireless_Stick ) || defined( Wireless_Bridge )
 #define Heltec_LoRa
 #endif
 
-#if defined( Class_Wifi_Kit ) || defined( Class_WIFI_LORA ) || defined( WIRELESS_STICK )
+#if defined( Class_Wifi_Kit ) || defined( Class_Wifi_LoRa ) || defined( Wireless_Stick )
 #define Heltec_Screen
 #endif
 
 /* wifi kit 32 and WiFi LoRa 32(V1) do not have vext */
-#if defined( WIFI_Kit_32_V3 ) || defined( WIFI_LORA_32_V2 ) || defined( WIFI_LORA_32_V3 )|| defined( WIFI_LORA_32_V4 ) || defined( Class_WIRELESS_STICK ) || defined( WIRELESS_BRIDGE )
+#if defined( WIFI_Kit_32_V3 ) || defined( WIFI_LoRa_32_V2 ) || defined( WIFI_LoRa_32_V3 ) || defined( Class_Wireless_Stick ) || defined( Wireless_Bridge )
 #define Heltec_Vext
-
-/* VEXT polarity for supported ESP32 OLED boards */
-#define VEXT_ON_LEVEL  LOW
-#define VEXT_OFF_LEVEL HIGH
-
 #endif
 
 
 #ifdef Heltec_Screen
 #include <Wire.h>
-#include "HT_SSD1306Wire.h"
+#include "oled/SSD1306Wire.h"
 #endif
 
 #ifdef Heltec_LoRa
