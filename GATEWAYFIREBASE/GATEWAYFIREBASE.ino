@@ -1,171 +1,371 @@
-#include <SPI.h>
-#include <SD.h>
-#include <Ethernet.h>
-#include <LoRa.h>
 #include <heltec.h>
-#include <ArduinoHttpClient.h>
-#include <ArduinoJson.h>
+#include <WiFi.h>
+#include <SPIFFS.h>
+#include <Ethernet.h>                    // W5500
+#include <Firebase_ESP_Client.h>
+#include <addons/TokenHelper.h>
 
-// ==================== PIN DEFINITIONS ====================
+// ===== WiFi =====
+#define WIFI_SSID       "Starlink_5GHz"
+#define WIFI_PASSWORD   "QwerTy123!"
 
-#define SPI_SCK   18
-#define SPI_MISO  19
-#define SPI_MOSI  23
-#define TF_CS     32
-#define ETH_CS    33
-#define ETH_RST   14   // optional reset
-#define ETH_INT   16   // optional interrupt
-#define LORA_CS   18   // built‑in LoRa CS
-#define LORA_RST  14
-#define LORA_DIO0 26
+// ===== Ethernet =====
+#define W5500_CS        32
+#define ETHERNET_TIMEOUT 10000           // ms
 
-// Ethernet MAC
-byte mac[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED};
+// ===== Firebase =====
+#define FIREBASE_HOST   "https://irriguage-lorawan-default-rtdb.firebaseio.com/"
+#define FIREBASE_AUTH   "D3V0fv7s18pDRQcz2GibAj1QHIcOX3tjxOfP4W76"
 
-// Firebase REST API (replace with your credentials)
-const char* FIREBASE_PROJECT = "irriguage-lorawan";
-const char* FIREBASE_API_KEY = "AIzaSyC6J7idqqdCfxYwoSNrA_IXh-DeVKCkez8";
-const char* FIREBASE_EMAIL = "gateway@irriguage.com";
-const char* FIREBASE_PASSWORD = "your_password";
+// ===== LoRa =====
+#define LORA_FREQUENCY   868E6
+#define LORA_SYNC_WORD   0xF3
+#define LORA_SPREADING   12
 
-// SD files
-const char* logFile = "/data.csv";
-const char* queueFile = "/queue.csv";
-
-// ==================== GLOBALS ====================
-
-EthernetClient ethClient;
-HttpClient httpClient = HttpClient(ethClient);
-
+// ===== Payload (matches the sensor gateway) =====
 struct LoRaPayload {
-  uint8_t sensor_id;
-  uint8_t moisture;
-  uint16_t seq;
-  int16_t battery;
+  uint8_t sensor1_moisture;
+  uint8_t sensor2_moisture;
+  uint8_t sensor3_moisture;
+  uint16_t sensor1_seq;
+  uint16_t sensor2_seq;
+  uint16_t sensor3_seq;
 };
 
-// ==================== SETUP ====================
+// ===== Firebase objects =====
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
 
+// ===== Network states =====
+bool ethernetReady = false;
+bool wifiReady = false;
+bool networkReady = false;          // true if either Ethernet or WiFi is up
+bool firebaseReady = false;
+
+unsigned long lastNetworkRetry = 0;
+unsigned long lastUploadAttempt = 0;
+const unsigned long UPLOAD_INTERVAL = 5000;
+
+// ===== SPIFFS =====
+const String DATA_DIR = "/data/";
+
+// ===== Ethernet MAC (will be derived from ESP32 MAC) =====
+byte mac[6];
+
+// ----------------------------------------------------------------
+bool initSPIFFS() {
+  if (!SPIFFS.begin(true)) {
+    Serial.println("SPIFFS mount failed");
+    return false;
+  }
+  if (!SPIFFS.exists(DATA_DIR)) SPIFFS.mkdir(DATA_DIR);
+  return true;
+}
+
+bool savePendingData(const String &jsonData) {
+  String fileName = DATA_DIR + String(millis()) + ".json";
+  File file = SPIFFS.open(fileName, FILE_WRITE);
+  if (!file) {
+    Serial.println("Failed to open file: " + fileName);
+    return false;
+  }
+  file.print(jsonData);
+  file.close();
+  Serial.println("Saved to SPIFFS: " + fileName);
+  return true;
+}
+
+void uploadPendingFiles() {
+  if (!networkReady || !firebaseReady) return;
+
+  File root = SPIFFS.open(DATA_DIR);
+  if (!root || !root.isDirectory()) {
+    Serial.println("Data directory error");
+    return;
+  }
+
+  File file = root.openNextFile();
+  int uploaded = 0;
+  while (file) {
+    String fileName = String(file.name());
+    String jsonString = file.readString();
+    file.close();
+
+    FirebaseJson json;
+    json.setJsonData(jsonString);
+
+    if (Firebase.RTDB.setJSON(&fbdo, "/sensor_data", &json)) {
+      Serial.println("Uploaded: " + fileName);
+      if (SPIFFS.remove(DATA_DIR + fileName)) uploaded++;
+      else Serial.println("Delete failed: " + fileName);
+    } else {
+      Serial.println("Upload failed: " + fileName);
+    }
+    file = root.openNextFile();
+    delay(10);
+  }
+  if (uploaded > 0) Serial.printf("Uploaded %d pending files\n", uploaded);
+}
+
+int countPendingFiles() {
+  File root = SPIFFS.open(DATA_DIR);
+  if (!root || !root.isDirectory()) return 0;
+  File file = root.openNextFile();
+  int count = 0;
+  while (file) { count++; file = root.openNextFile(); }
+  return count;
+}
+
+// ----------------------------------------------------------------
+void updateDisplay(const LoRaPayload *payload, bool newData) {
+  static unsigned long lastDisplayUpdate = 0;
+  if (millis() - lastDisplayUpdate < 500) return;
+  lastDisplayUpdate = millis();
+
+  Heltec.display->clear();
+  Heltec.display->setTextAlignment(TEXT_ALIGN_LEFT);
+  Heltec.display->setFont(ArialMT_Plain_16);
+  Heltec.display->drawString(0, 0, "Gateway");
+  Heltec.display->drawHorizontalLine(0, 16, 128);
+
+  Heltec.display->setFont(ArialMT_Plain_10);
+  int yStart = 22, lineHeight = 14;
+  for (int i = 1; i <= 3; i++) {
+    int y = yStart + (i - 1) * lineHeight;
+    Heltec.display->drawString(0, y, "S" + String(i));
+    if (newData && payload) {
+      uint8_t moist = (i == 1) ? payload->sensor1_moisture :
+                      (i == 2) ? payload->sensor2_moisture :
+                      payload->sensor3_moisture;
+      uint16_t seq  = (i == 1) ? payload->sensor1_seq :
+                      (i == 2) ? payload->sensor2_seq :
+                      payload->sensor3_seq;
+      if (moist != 0xFF) {
+        Heltec.display->drawString(18, y, String(moist) + "%");
+        Heltec.display->drawString(70, y, "Seq:" + String(seq));
+      } else {
+        Heltec.display->drawString(18, y, "--%");
+        Heltec.display->drawString(70, y, "Seq:--");
+      }
+    } else {
+      Heltec.display->drawString(18, y, "--%");
+      Heltec.display->drawString(70, y, "Seq:--");
+    }
+  }
+  Heltec.display->setFont(ArialMT_Plain_10);
+  String status = "Ether:" + String(ethernetReady ? "OK" : "OFF");
+  status += " WiFi:" + String(wifiReady ? "OK" : "OFF");
+  status += " FB:" + String(firebaseReady ? "OK" : "OFF");
+  status += " P:" + String(countPendingFiles());
+  Heltec.display->drawString(0, 60, status);
+  Heltec.display->display();
+}
+
+// ----------------------------------------------------------------
+void initFirebase() {
+  config.host = FIREBASE_HOST;
+  config.signer.tokens.legacy_token = FIREBASE_AUTH;
+  Firebase.begin(&config, &auth);
+  firebaseReady = true;
+  Serial.println("Firebase initialised");
+}
+
+// ----------------------------------------------------------------
+bool initEthernet() {
+  Ethernet.init(W5500_CS);
+  // Derive MAC from ESP32's WiFi MAC (avoid conflict)
+  WiFi.macAddress(mac);
+  mac[5] += 1;                      // offset
+
+  Serial.print("Starting Ethernet (DHCP)...");
+  if (Ethernet.begin(mac) == 0) {
+    Serial.println(" Failed");
+    return false;
+  }
+  unsigned long start = millis();
+  while ((uint32_t)Ethernet.localIP() == INADDR_NONE && millis() - start < ETHERNET_TIMEOUT) {
+    delay(100);
+    Ethernet.maintain();
+  }
+  if ((uint32_t)Ethernet.localIP() == INADDR_NONE) {
+    Serial.println(" DHCP timeout");
+    return false;
+  }
+  Serial.print(" OK, IP: ");
+  Serial.println(Ethernet.localIP());
+  return true;
+}
+
+// ----------------------------------------------------------------
+void manageNetworks() {
+  // ----- Ethernet -----
+  if (!ethernetReady) {
+    // Retry Ethernet every 10 seconds
+    if (millis() - lastNetworkRetry < 10000) return;
+    lastNetworkRetry = millis();
+    if (initEthernet()) {
+      ethernetReady = true;
+      if (!firebaseReady) initFirebase();
+    }
+  } else {
+    // Check if Ethernet is still alive
+    Ethernet.maintain();
+    if ((uint32_t)Ethernet.localIP() == INADDR_NONE) {
+      Serial.println("Ethernet lost");
+      ethernetReady = false;
+      networkReady = false;
+      firebaseReady = false;
+    }
+  }
+
+  // ----- WiFi (fallback) -----
+  if (!ethernetReady) {
+    if (wifiReady) {
+      if (WiFi.status() != WL_CONNECTED) {
+        wifiReady = false;
+        networkReady = false;
+        firebaseReady = false;
+        Serial.println("WiFi lost");
+      }
+    } else {
+      // Retry WiFi every 5 seconds
+      if (millis() - lastNetworkRetry < 5000) return;
+      lastNetworkRetry = millis();
+      Serial.println("Connecting to WiFi...");
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      unsigned long start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+        delay(100);
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        wifiReady = true;
+        Serial.print("WiFi connected, IP: ");
+        Serial.println(WiFi.localIP());
+        if (!firebaseReady) initFirebase();
+      } else {
+        Serial.println("WiFi connection failed");
+        wifiReady = false;
+      }
+    }
+  }
+
+  // Update overall network status
+  networkReady = (ethernetReady || wifiReady);
+  if (!networkReady) {
+    firebaseReady = false;          // will re‑init when network comes back
+  }
+}
+
+// ----------------------------------------------------------------
+bool processLoRaPacket() {
+  int packetSize = LoRa.parsePacket();
+  if (packetSize == 0) return false;
+
+  if (packetSize != sizeof(LoRaPayload)) {
+    Serial.println("Invalid packet size");
+    return false;
+  }
+
+  LoRaPayload payload;
+  int index = 0;
+  while (LoRa.available()) {
+    ((uint8_t*)&payload)[index++] = LoRa.read();
+  }
+  if (index != sizeof(payload)) {
+    Serial.println("Incomplete packet");
+    return false;
+  }
+
+  FirebaseJson json;
+  json.set("sensor1_moisture", payload.sensor1_moisture);
+  json.set("sensor2_moisture", payload.sensor2_moisture);
+  json.set("sensor3_moisture", payload.sensor3_moisture);
+  json.set("sensor1_seq", payload.sensor1_seq);
+  json.set("sensor2_seq", payload.sensor2_seq);
+  json.set("sensor3_seq", payload.sensor3_seq);
+  json.set("timestamp", millis());
+
+  bool sent = false;
+  if (networkReady && firebaseReady) {
+    if (Firebase.RTDB.setJSON(&fbdo, "/sensor_data", &json)) {
+      Serial.println("Data sent to Firebase");
+      sent = true;
+    } else {
+      Serial.printf("Firebase error: %s\n", fbdo.errorReason().c_str());
+    }
+  }
+
+  if (!sent) {
+    String jsonString;
+    json.toString(jsonString, false);
+    if (savePendingData(jsonString)) {
+      Serial.println("Data saved to SPIFFS (offline)");
+    }
+  }
+
+  updateDisplay(&payload, true);
+  return true;
+}
+
+// ----------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
-  delay(2000);
-  Serial.println("\n[BOOT] Gateway");
+  delay(1000);
+  Serial.println("\n[BOOT] LoRa → Firebase Gateway");
 
-  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
+  Heltec.begin(true, false, true, true, LORA_FREQUENCY);
+  Heltec.display->flipScreenVertically();
+  Heltec.display->clear();
+  Heltec.display->setFont(ArialMT_Plain_16);
+  Heltec.display->drawString(0, 0, "Initialising");
+  Heltec.display->display();
 
-  // Init LoRa
-  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
-  if (!LoRa.begin(868E6)) {
+  if (!initSPIFFS()) {
+    Heltec.display->clear();
+    Heltec.display->drawString(0, 0, "SPIFFS Error");
+    Heltec.display->display();
+    while (1);
+  }
+
+  // ---- LoRa (shared SPI bus) ----
+  SPI.begin(5, 19, 27, 18);         // SCK, MISO, MOSI, SS (LoRa CS)
+  LoRa.setPins(18, 14, 26);         // NSS, DIO0, RST
+  if (!LoRa.begin(LORA_FREQUENCY, true)) {
     Serial.println("LoRa init failed");
-  } else {
-    LoRa.setSyncWord(0xF3);
-    LoRa.setSpreadingFactor(12);
-    LoRa.enableCrc();
-    Serial.println("LoRa ready");
+    Heltec.display->clear();
+    Heltec.display->drawString(0, 0, "LoRa Error");
+    Heltec.display->display();
+    while (1);
   }
+  LoRa.setSyncWord(LORA_SYNC_WORD);
+  LoRa.setSpreadingFactor(LORA_SPREADING);
+  LoRa.enableCrc();
+  Serial.println("LoRa ready");
 
-  // Init SD
-  if (!SD.begin(TF_CS)) {
-    Serial.println("SD init failed");
-  } else {
-    Serial.println("SD ready");
-    // create log files if missing
-    if (!SD.exists(logFile)) {
-      File f = SD.open(logFile, FILE_WRITE);
-      if (f) { f.println("timestamp,sensor_id,moisture,seq,battery,sent"); f.close(); }
-    }
-    if (!SD.exists(queueFile)) {
-      File f = SD.open(queueFile, FILE_WRITE);
-      if (f) f.close();
-    }
-  }
+  // ---- Network ----
+  WiFi.mode(WIFI_STA);
+  ethernetReady = false;
+  wifiReady = false;
+  networkReady = false;
+  firebaseReady = false;
+  lastNetworkRetry = millis();
 
-  // Init Ethernet
-  Ethernet.init(ETH_CS);
-  Ethernet.begin(mac);
-  int attempts = 0;
-  while (Ethernet.localIP() == INADDR_NONE && attempts < 30) {
-    delay(500);
-    Ethernet.maintain();
-    attempts++;
-  }
-  if (Ethernet.localIP() != INADDR_NONE) {
-    Serial.print("Ethernet IP: ");
-    Serial.println(Ethernet.localIP());
-  } else {
-    Serial.println("Ethernet failed");
-  }
-
+  updateDisplay(nullptr, false);
   Serial.println("Gateway ready");
 }
 
-// ==================== LOOP ====================
-
+// ----------------------------------------------------------------
 void loop() {
-  // Check LoRa
-  int packetSize = LoRa.parsePacket();
-  if (packetSize == sizeof(LoRaPayload)) {
-    LoRaPayload pkt;
-    LoRa.readBytes((uint8_t*)&pkt, sizeof(pkt));
-    Serial.println("Packet received");
-    saveToSD(pkt);
-    uploadToFirebase(pkt);
+  manageNetworks();                 // handles Ethernet and WiFi
+
+  processLoRaPacket();
+
+  if (networkReady && firebaseReady && (millis() - lastUploadAttempt > UPLOAD_INTERVAL)) {
+    lastUploadAttempt = millis();
+    uploadPendingFiles();
+    updateDisplay(nullptr, false);
   }
 
-  // Process queue every 30 seconds
-  static unsigned long lastQueue = 0;
-  if (millis() - lastQueue > 30000) {
-    processQueue();
-    lastQueue = millis();
-  }
   delay(10);
-}
-
-// ==================== SD LOGGING ====================
-
-void saveToSD(LoRaPayload pkt) {
-  if (!SD.exists(logFile)) return;
-  File f = SD.open(logFile, FILE_APPEND);
-  if (!f) return;
-  String line = String(millis()) + "," + String(pkt.sensor_id) + "," + String(pkt.moisture) + "," + String(pkt.seq) + "," + String(pkt.battery) + ",0\n";
-  f.print(line);
-  f.close();
-  // also add to queue
-  File q = SD.open(queueFile, FILE_APPEND);
-  if (q) { q.print(line); q.close(); }
-}
-
-// ==================== FIREBASE UPLOAD ====================
-
-bool uploadToFirebase(LoRaPayload pkt) {
-  if (Ethernet.localIP() == INADDR_NONE) return false;
-  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT) + "/databases/(default)/documents/readings?key=" + String(FIREBASE_API_KEY);
-  StaticJsonDocument<256> doc;
-  doc["fields"]["sensor_id"]["integerValue"] = pkt.sensor_id;
-  doc["fields"]["moisture"]["integerValue"] = pkt.moisture;
-  doc["fields"]["seq"]["integerValue"] = pkt.seq;
-  doc["fields"]["battery"]["integerValue"] = pkt.battery;
-  doc["fields"]["timestamp"]["stringValue"] = String(millis());
-  String body; serializeJson(doc, body);
-
-  httpClient.post(url);
-  httpClient.addHeader("Content-Type", "application/json");
-  httpClient.print(body);
-  int status = httpClient.responseStatusCode();
-  if (status == 200) {
-    Serial.println("Upload OK");
-    return true;
-  } else {
-    Serial.print("Upload failed: ");
-    Serial.println(status);
-    return false;
-  }
-}
-
-// ==================== QUEUE PROCESSING ====================
-
-void processQueue() {
-  // Simplified: for a real system, parse and mark sent.
-  // We'll just clear the queue (demo only).
-  if (SD.exists(queueFile)) SD.remove(queueFile);
 }
