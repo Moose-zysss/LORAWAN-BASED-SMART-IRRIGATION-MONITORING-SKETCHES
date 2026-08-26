@@ -22,7 +22,7 @@
 #define LORA_SYNC_WORD   0xF3
 #define LORA_SPREADING   12
 
-// ===== Payload (matches the sensor gateway) =====
+// ===== Payload =====
 struct LoRaPayload {
   uint8_t sensor1_moisture;
   uint8_t sensor2_moisture;
@@ -40,7 +40,7 @@ FirebaseConfig config;
 // ===== Network states =====
 bool ethernetReady = false;
 bool wifiReady = false;
-bool networkReady = false;          // true if either Ethernet or WiFi is up
+bool networkReady = false;
 bool firebaseReady = false;
 
 unsigned long lastNetworkRetry = 0;
@@ -50,8 +50,14 @@ const unsigned long UPLOAD_INTERVAL = 5000;
 // ===== SPIFFS =====
 const String DATA_DIR = "/data/";
 
-// ===== Ethernet MAC (will be derived from ESP32 MAC) =====
+// ===== Ethernet MAC =====
 byte mac[6];
+
+// ===== Ethernet client =====
+EthernetClient ethClient;
+
+// ===== Dummy MAC for clearing Ethernet client =====
+uint8_t dummyMac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 // ----------------------------------------------------------------
 bool initSPIFFS() {
@@ -163,7 +169,20 @@ void updateDisplay(const LoRaPayload *payload, bool newData) {
 }
 
 // ----------------------------------------------------------------
+void setFirebaseClient() {
+  if (ethernetReady) {
+    // Use Ethernet – pass MAC, CS pin, reset pin (-1 = not used)
+    fbdo.setEthernetClient(&ethClient, mac, W5500_CS, -1);
+    Serial.println("Firebase client: Ethernet");
+  } else {
+    // Clear Ethernet client – fall back to default WiFi client
+    fbdo.setEthernetClient(nullptr, dummyMac, -1, -1);
+    Serial.println("Firebase client: WiFi (default)");
+  }
+}
+
 void initFirebase() {
+  setFirebaseClient();   // ensure correct client before starting
   config.host = FIREBASE_HOST;
   config.signer.tokens.legacy_token = FIREBASE_AUTH;
   Firebase.begin(&config, &auth);
@@ -174,7 +193,6 @@ void initFirebase() {
 // ----------------------------------------------------------------
 bool initEthernet() {
   Ethernet.init(W5500_CS);
-  // Derive MAC from ESP32's WiFi MAC (avoid conflict)
   WiFi.macAddress(mac);
   mac[5] += 1;                      // offset
 
@@ -201,21 +219,21 @@ bool initEthernet() {
 void manageNetworks() {
   // ----- Ethernet -----
   if (!ethernetReady) {
-    // Retry Ethernet every 10 seconds
     if (millis() - lastNetworkRetry < 10000) return;
     lastNetworkRetry = millis();
     if (initEthernet()) {
       ethernetReady = true;
       if (!firebaseReady) initFirebase();
+      else setFirebaseClient();
     }
   } else {
-    // Check if Ethernet is still alive
     Ethernet.maintain();
     if ((uint32_t)Ethernet.localIP() == INADDR_NONE) {
       Serial.println("Ethernet lost");
       ethernetReady = false;
       networkReady = false;
       firebaseReady = false;
+      setFirebaseClient();
     }
   }
 
@@ -227,9 +245,9 @@ void manageNetworks() {
         networkReady = false;
         firebaseReady = false;
         Serial.println("WiFi lost");
+        setFirebaseClient();
       }
     } else {
-      // Retry WiFi every 5 seconds
       if (millis() - lastNetworkRetry < 5000) return;
       lastNetworkRetry = millis();
       Serial.println("Connecting to WiFi...");
@@ -243,6 +261,7 @@ void manageNetworks() {
         Serial.print("WiFi connected, IP: ");
         Serial.println(WiFi.localIP());
         if (!firebaseReady) initFirebase();
+        else setFirebaseClient();
       } else {
         Serial.println("WiFi connection failed");
         wifiReady = false;
@@ -250,10 +269,9 @@ void manageNetworks() {
     }
   }
 
-  // Update overall network status
   networkReady = (ethernetReady || wifiReady);
   if (!networkReady) {
-    firebaseReady = false;          // will re‑init when network comes back
+    firebaseReady = false;
   }
 }
 
@@ -328,9 +346,9 @@ void setup() {
     while (1);
   }
 
-  // ---- LoRa (shared SPI bus) ----
-  SPI.begin(5, 19, 27, 18);         // SCK, MISO, MOSI, SS (LoRa CS)
-  LoRa.setPins(18, 14, 26);         // NSS, DIO0, RST
+  // ---- LoRa ----
+  SPI.begin(5, 19, 27, 18);
+  LoRa.setPins(18, 14, 26);
   if (!LoRa.begin(LORA_FREQUENCY, true)) {
     Serial.println("LoRa init failed");
     Heltec.display->clear();
@@ -357,8 +375,7 @@ void setup() {
 
 // ----------------------------------------------------------------
 void loop() {
-  manageNetworks();                 // handles Ethernet and WiFi
-
+  manageNetworks();
   processLoRaPacket();
 
   if (networkReady && firebaseReady && (millis() - lastUploadAttempt > UPLOAD_INTERVAL)) {
