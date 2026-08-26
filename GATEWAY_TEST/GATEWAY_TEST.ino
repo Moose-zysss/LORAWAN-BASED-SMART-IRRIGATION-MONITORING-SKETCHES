@@ -32,6 +32,10 @@ struct LoRaPayload {
   uint16_t sensor3_seq;
 };
 
+// ===== Last received payload (for display) =====
+LoRaPayload lastPayload;
+bool hasPayload = false;
+
 // ===== Firebase objects =====
 FirebaseData fbdo;
 FirebaseAuth auth;
@@ -124,47 +128,48 @@ int countPendingFiles() {
 }
 
 // ----------------------------------------------------------------
-void updateDisplay(const LoRaPayload *payload, bool newData) {
+void updateDisplay() {
   static unsigned long lastDisplayUpdate = 0;
   if (millis() - lastDisplayUpdate < 500) return;
   lastDisplayUpdate = millis();
 
   Heltec.display->clear();
   Heltec.display->setTextAlignment(TEXT_ALIGN_LEFT);
+
+  // ---- Title ----
   Heltec.display->setFont(ArialMT_Plain_16);
   Heltec.display->drawString(0, 0, "Gateway");
-  Heltec.display->drawHorizontalLine(0, 16, 128);
 
+  // ---- Connection status (small font) ----
   Heltec.display->setFont(ArialMT_Plain_10);
-  int yStart = 22, lineHeight = 14;
+  String status = "E:" + String(ethernetReady ? "OK" : "OFF");
+  status += " W:" + String(wifiReady ? "OK" : "OFF");
+  status += " F:" + String(firebaseReady ? "OK" : "OFF");
+  status += " P:" + String(countPendingFiles());
+  Heltec.display->drawString(0, 18, status);
+
+  // ---- Sensor readings (3 lines) ----
+  int yStart = 32;
+  int lineHeight = 12;
   for (int i = 1; i <= 3; i++) {
     int y = yStart + (i - 1) * lineHeight;
-    Heltec.display->drawString(0, y, "S" + String(i));
-    if (newData && payload) {
-      uint8_t moist = (i == 1) ? payload->sensor1_moisture :
-                      (i == 2) ? payload->sensor2_moisture :
-                      payload->sensor3_moisture;
-      uint16_t seq  = (i == 1) ? payload->sensor1_seq :
-                      (i == 2) ? payload->sensor2_seq :
-                      payload->sensor3_seq;
+    String label = "S" + String(i) + ": ";
+    String value;
+    if (hasPayload) {
+      uint8_t moist = (i == 1) ? lastPayload.sensor1_moisture :
+                      (i == 2) ? lastPayload.sensor2_moisture :
+                      lastPayload.sensor3_moisture;
       if (moist != 0xFF) {
-        Heltec.display->drawString(18, y, String(moist) + "%");
-        Heltec.display->drawString(70, y, "Seq:" + String(seq));
+        value = String(moist) + "%";
       } else {
-        Heltec.display->drawString(18, y, "--%");
-        Heltec.display->drawString(70, y, "Seq:--");
+        value = "--%";
       }
     } else {
-      Heltec.display->drawString(18, y, "--%");
-      Heltec.display->drawString(70, y, "Seq:--");
+      value = "--%";
     }
+    Heltec.display->drawString(0, y, label + value);
   }
-  Heltec.display->setFont(ArialMT_Plain_10);
-  String status = "Ether:" + String(ethernetReady ? "OK" : "OFF");
-  status += " WiFi:" + String(wifiReady ? "OK" : "OFF");
-  status += " FB:" + String(firebaseReady ? "OK" : "OFF");
-  status += " P:" + String(countPendingFiles());
-  Heltec.display->drawString(0, 60, status);
+
   Heltec.display->display();
 }
 
@@ -295,6 +300,10 @@ bool processLoRaPacket() {
     return false;
   }
 
+  // Store for display
+  lastPayload = payload;
+  hasPayload = true;
+
   FirebaseJson json;
   json.set("sensor1_moisture", payload.sensor1_moisture);
   json.set("sensor2_moisture", payload.sensor2_moisture);
@@ -322,7 +331,7 @@ bool processLoRaPacket() {
     }
   }
 
-  updateDisplay(&payload, true);
+  updateDisplay();
   return true;
 }
 
@@ -369,7 +378,7 @@ void setup() {
   firebaseReady = false;
   lastNetworkRetry = millis();
 
-  updateDisplay(nullptr, false);
+  updateDisplay();
   Serial.println("Gateway ready");
 }
 
@@ -381,7 +390,7 @@ void loop() {
   if (networkReady && firebaseReady && (millis() - lastUploadAttempt > UPLOAD_INTERVAL)) {
     lastUploadAttempt = millis();
     uploadPendingFiles();
-    updateDisplay(nullptr, false);
+    updateDisplay();
   }
 
   delay(10);
