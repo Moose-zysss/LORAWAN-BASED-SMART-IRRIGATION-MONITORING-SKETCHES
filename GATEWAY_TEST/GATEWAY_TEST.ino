@@ -1,7 +1,8 @@
 #include <heltec.h>
 #include <WiFi.h>
 #include <SPIFFS.h>
-#include <Ethernet.h>                    // W5500
+#include <SD.h>                      // <-- added
+#include <Ethernet.h>
 #include <Firebase_ESP_Client.h>
 #include <addons/TokenHelper.h>
 
@@ -11,7 +12,11 @@
 
 // ===== Ethernet =====
 #define W5500_CS        32
-#define ETHERNET_TIMEOUT 10000           // ms
+#define ETHERNET_TIMEOUT 10000
+
+// ===== SD card (same SPI bus, CS=4) =====
+#define SD_CS           4
+#define SD_LOG_FILE     "/logs.txt"
 
 // ===== Firebase =====
 #define FIREBASE_HOST   "https://irriguage-lorawan-default-rtdb.firebaseio.com/"
@@ -32,10 +37,6 @@ struct LoRaPayload {
   uint16_t sensor3_seq;
 };
 
-// ===== Last received payload (for display) =====
-LoRaPayload lastPayload;
-bool hasPayload = false;
-
 // ===== Firebase objects =====
 FirebaseData fbdo;
 FirebaseAuth auth;
@@ -46,6 +47,7 @@ bool ethernetReady = false;
 bool wifiReady = false;
 bool networkReady = false;
 bool firebaseReady = false;
+bool sdReady = false;                // <-- added
 
 unsigned long lastNetworkRetry = 0;
 unsigned long lastUploadAttempt = 0;
@@ -56,11 +58,7 @@ const String DATA_DIR = "/data/";
 
 // ===== Ethernet MAC =====
 byte mac[6];
-
-// ===== Ethernet client =====
 EthernetClient ethClient;
-
-// ===== Dummy MAC for clearing Ethernet client =====
 uint8_t dummyMac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 // ----------------------------------------------------------------
@@ -73,7 +71,30 @@ bool initSPIFFS() {
   return true;
 }
 
+// ===== SD initialisation =====
+bool initSD() {
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  delay(500);
+  // Try multiple speeds
+  uint32_t speeds[] = { 4000000 };
+  for (int i = 0; i < 3; i++) {
+    if (SD.begin(SD_CS, SPI, speeds[i])) {
+      Serial.print("SD mounted at ");
+      Serial.print(speeds[i] / 1000);
+      Serial.println(" kHz");
+      return true;
+    }
+    SD.end();
+    delay(100);
+  }
+  Serial.println("SD init failed – will continue without SD");
+  return false;
+}
+
+// ===== Save to SPIFFS + SD =====
 bool savePendingData(const String &jsonData) {
+  // --- SPIFFS ---
   String fileName = DATA_DIR + String(millis()) + ".json";
   File file = SPIFFS.open(fileName, FILE_WRITE);
   if (!file) {
@@ -83,9 +104,22 @@ bool savePendingData(const String &jsonData) {
   file.print(jsonData);
   file.close();
   Serial.println("Saved to SPIFFS: " + fileName);
+
+  // --- SD card (append) ---
+  if (sdReady) {
+    File sdFile = SD.open(SD_LOG_FILE, FILE_APPEND);
+    if (sdFile) {
+      sdFile.println(jsonData);
+      sdFile.close();
+      Serial.println("Appended to SD log");
+    } else {
+      Serial.println("SD write failed");
+    }
+  }
   return true;
 }
 
+// ----------------------------------------------------------------
 void uploadPendingFiles() {
   if (!networkReady || !firebaseReady) return;
 
@@ -128,66 +162,64 @@ int countPendingFiles() {
 }
 
 // ----------------------------------------------------------------
-void updateDisplay() {
+void updateDisplay(const LoRaPayload *payload, bool newData) {
   static unsigned long lastDisplayUpdate = 0;
   if (millis() - lastDisplayUpdate < 500) return;
   lastDisplayUpdate = millis();
 
   Heltec.display->clear();
   Heltec.display->setTextAlignment(TEXT_ALIGN_LEFT);
-
-  // ---- Title ----
   Heltec.display->setFont(ArialMT_Plain_16);
   Heltec.display->drawString(0, 0, "Gateway");
+  Heltec.display->drawHorizontalLine(0, 16, 128);
 
-  // ---- Connection status (small font) ----
   Heltec.display->setFont(ArialMT_Plain_10);
-  String status = "E:" + String(ethernetReady ? "OK" : "OFF");
-  status += " W:" + String(wifiReady ? "OK" : "OFF");
-  status += " F:" + String(firebaseReady ? "OK" : "OFF");
-  status += " P:" + String(countPendingFiles());
-  Heltec.display->drawString(0, 18, status);
-
-  // ---- Sensor readings (3 lines) ----
-  int yStart = 32;
-  int lineHeight = 12;
+  int yStart = 22, lineHeight = 14;
   for (int i = 1; i <= 3; i++) {
     int y = yStart + (i - 1) * lineHeight;
-    String label = "S" + String(i) + ": ";
-    String value;
-    if (hasPayload) {
-      uint8_t moist = (i == 1) ? lastPayload.sensor1_moisture :
-                      (i == 2) ? lastPayload.sensor2_moisture :
-                      lastPayload.sensor3_moisture;
+    Heltec.display->drawString(0, y, "S" + String(i));
+    if (newData && payload) {
+      uint8_t moist = (i == 1) ? payload->sensor1_moisture :
+                      (i == 2) ? payload->sensor2_moisture :
+                      payload->sensor3_moisture;
+      uint16_t seq  = (i == 1) ? payload->sensor1_seq :
+                      (i == 2) ? payload->sensor2_seq :
+                      payload->sensor3_seq;
       if (moist != 0xFF) {
-        value = String(moist) + "%";
+        Heltec.display->drawString(18, y, String(moist) + "%");
+        Heltec.display->drawString(70, y, "Seq:" + String(seq));
       } else {
-        value = "--%";
+        Heltec.display->drawString(18, y, "--%");
+        Heltec.display->drawString(70, y, "Seq:--");
       }
     } else {
-      value = "--%";
+      Heltec.display->drawString(18, y, "--%");
+      Heltec.display->drawString(70, y, "Seq:--");
     }
-    Heltec.display->drawString(0, y, label + value);
   }
-
+  Heltec.display->setFont(ArialMT_Plain_10);
+  String status = "Ether:" + String(ethernetReady ? "OK" : "OFF");
+  status += " WiFi:" + String(wifiReady ? "OK" : "OFF");
+  status += " FB:" + String(firebaseReady ? "OK" : "OFF");
+  status += " SD:" + String(sdReady ? "OK" : "OFF");   // <-- added
+  status += " P:" + String(countPendingFiles());
+  Heltec.display->drawString(0, 60, status);
   Heltec.display->display();
 }
 
 // ----------------------------------------------------------------
 void setFirebaseClient() {
   if (ethernetReady) {
-    // Use Ethernet – pass MAC, CS pin, reset pin (-1 = not used)
     fbdo.setEthernetClient(&ethClient, mac, W5500_CS, -1);
     Serial.println("Firebase client: Ethernet");
   } else {
-    // Clear Ethernet client – fall back to default WiFi client
     fbdo.setEthernetClient(nullptr, dummyMac, -1, -1);
     Serial.println("Firebase client: WiFi (default)");
   }
 }
 
 void initFirebase() {
-  setFirebaseClient();   // ensure correct client before starting
+  setFirebaseClient();
   config.host = FIREBASE_HOST;
   config.signer.tokens.legacy_token = FIREBASE_AUTH;
   Firebase.begin(&config, &auth);
@@ -199,7 +231,7 @@ void initFirebase() {
 bool initEthernet() {
   Ethernet.init(W5500_CS);
   WiFi.macAddress(mac);
-  mac[5] += 1;                      // offset
+  mac[5] += 1;
 
   Serial.print("Starting Ethernet (DHCP)...");
   if (Ethernet.begin(mac) == 0) {
@@ -300,10 +332,6 @@ bool processLoRaPacket() {
     return false;
   }
 
-  // Store for display
-  lastPayload = payload;
-  hasPayload = true;
-
   FirebaseJson json;
   json.set("sensor1_moisture", payload.sensor1_moisture);
   json.set("sensor2_moisture", payload.sensor2_moisture);
@@ -331,7 +359,7 @@ bool processLoRaPacket() {
     }
   }
 
-  updateDisplay();
+  updateDisplay(&payload, true);
   return true;
 }
 
@@ -355,8 +383,8 @@ void setup() {
     while (1);
   }
 
-  // ---- LoRa ----
-  SPI.begin(5, 19, 27, 18);
+  // ---- LoRa (Heltec driver) ----
+  SPI.begin(5, 19, 27, 18);   // sets SCK=5, MOSI=27, MISO=19, CS=18
   LoRa.setPins(18, 14, 26);
   if (!LoRa.begin(LORA_FREQUENCY, true)) {
     Serial.println("LoRa init failed");
@@ -370,6 +398,9 @@ void setup() {
   LoRa.enableCrc();
   Serial.println("LoRa ready");
 
+  // ---- SD card (same bus) ----
+  sdReady = initSD();
+
   // ---- Network ----
   WiFi.mode(WIFI_STA);
   ethernetReady = false;
@@ -378,7 +409,7 @@ void setup() {
   firebaseReady = false;
   lastNetworkRetry = millis();
 
-  updateDisplay();
+  updateDisplay(nullptr, false);
   Serial.println("Gateway ready");
 }
 
@@ -390,7 +421,7 @@ void loop() {
   if (networkReady && firebaseReady && (millis() - lastUploadAttempt > UPLOAD_INTERVAL)) {
     lastUploadAttempt = millis();
     uploadPendingFiles();
-    updateDisplay();
+    updateDisplay(nullptr, false);
   }
 
   delay(10);
