@@ -1,13 +1,13 @@
 #include <heltec.h>
 #include <WiFi.h>
 #include <SPIFFS.h>
-#include <SD.h>                      // <-- added
+#include <SD.h>
 #include <Ethernet.h>
 #include <Firebase_ESP_Client.h>
 #include <addons/TokenHelper.h>
 
 // ===== WiFi =====
-#define WIFI_SSID       "Starlink_5GHz"
+#define WIFI_SSID       "Starlink"
 #define WIFI_PASSWORD   "QwerTy123!"
 
 // ===== Ethernet =====
@@ -47,9 +47,14 @@ bool ethernetReady = false;
 bool wifiReady = false;
 bool networkReady = false;
 bool firebaseReady = false;
-bool sdReady = false;                // <-- added
+bool sdReady = false;
 
-unsigned long lastNetworkRetry = 0;
+// Separate retry timers for Ethernet and WiFi
+unsigned long lastEthernetRetry = 0;
+unsigned long lastWifiRetry = 0;
+const unsigned long ETHERNET_RETRY_INTERVAL = 10000; // 10s
+const unsigned long WIFI_RETRY_INTERVAL = 5000;      // 5s
+
 unsigned long lastUploadAttempt = 0;
 const unsigned long UPLOAD_INTERVAL = 5000;
 
@@ -76,8 +81,7 @@ bool initSD() {
   pinMode(SD_CS, OUTPUT);
   digitalWrite(SD_CS, HIGH);
   delay(500);
-  // Try multiple speeds
-  uint32_t speeds[] = { 4000000 };
+  uint32_t speeds[] = { 400000, 1000000, 4000000 };
   for (int i = 0; i < 3; i++) {
     if (SD.begin(SD_CS, SPI, speeds[i])) {
       Serial.print("SD mounted at ");
@@ -94,7 +98,6 @@ bool initSD() {
 
 // ===== Save to SPIFFS + SD =====
 bool savePendingData(const String &jsonData) {
-  // --- SPIFFS ---
   String fileName = DATA_DIR + String(millis()) + ".json";
   File file = SPIFFS.open(fileName, FILE_WRITE);
   if (!file) {
@@ -105,7 +108,6 @@ bool savePendingData(const String &jsonData) {
   file.close();
   Serial.println("Saved to SPIFFS: " + fileName);
 
-  // --- SD card (append) ---
   if (sdReady) {
     File sdFile = SD.open(SD_LOG_FILE, FILE_APPEND);
     if (sdFile) {
@@ -162,53 +164,8 @@ int countPendingFiles() {
 }
 
 // ----------------------------------------------------------------
-void updateDisplay(const LoRaPayload *payload, bool newData) {
-  static unsigned long lastDisplayUpdate = 0;
-  if (millis() - lastDisplayUpdate < 500) return;
-  lastDisplayUpdate = millis();
-
-  Heltec.display->clear();
-  Heltec.display->setTextAlignment(TEXT_ALIGN_LEFT);
-  Heltec.display->setFont(ArialMT_Plain_16);
-  Heltec.display->drawString(0, 0, "Gateway");
-  Heltec.display->drawHorizontalLine(0, 16, 128);
-
-  Heltec.display->setFont(ArialMT_Plain_10);
-  int yStart = 22, lineHeight = 14;
-  for (int i = 1; i <= 3; i++) {
-    int y = yStart + (i - 1) * lineHeight;
-    Heltec.display->drawString(0, y, "S" + String(i));
-    if (newData && payload) {
-      uint8_t moist = (i == 1) ? payload->sensor1_moisture :
-                      (i == 2) ? payload->sensor2_moisture :
-                      payload->sensor3_moisture;
-      uint16_t seq  = (i == 1) ? payload->sensor1_seq :
-                      (i == 2) ? payload->sensor2_seq :
-                      payload->sensor3_seq;
-      if (moist != 0xFF) {
-        Heltec.display->drawString(18, y, String(moist) + "%");
-        Heltec.display->drawString(70, y, "Seq:" + String(seq));
-      } else {
-        Heltec.display->drawString(18, y, "--%");
-        Heltec.display->drawString(70, y, "Seq:--");
-      }
-    } else {
-      Heltec.display->drawString(18, y, "--%");
-      Heltec.display->drawString(70, y, "Seq:--");
-    }
-  }
-  Heltec.display->setFont(ArialMT_Plain_10);
-  String status = "Ether:" + String(ethernetReady ? "OK" : "OFF");
-  status += " WiFi:" + String(wifiReady ? "OK" : "OFF");
-  status += " FB:" + String(firebaseReady ? "OK" : "OFF");
-  status += " SD:" + String(sdReady ? "OK" : "OFF");   // <-- added
-  status += " P:" + String(countPendingFiles());
-  Heltec.display->drawString(0, 60, status);
-  Heltec.display->display();
-}
-
-// ----------------------------------------------------------------
 void setFirebaseClient() {
+  // Prefer Ethernet if available, otherwise WiFi
   if (ethernetReady) {
     fbdo.setEthernetClient(&ethClient, mac, W5500_CS, -1);
     Serial.println("Firebase client: Ethernet");
@@ -224,7 +181,7 @@ void initFirebase() {
   config.signer.tokens.legacy_token = FIREBASE_AUTH;
   Firebase.begin(&config, &auth);
   firebaseReady = true;
-  Serial.println("Firebase initialised");
+  Serial.println("Firebase init -done");
 }
 
 // ----------------------------------------------------------------
@@ -233,7 +190,7 @@ bool initEthernet() {
   WiFi.macAddress(mac);
   mac[5] += 1;
 
-  Serial.print("Starting Ethernet (DHCP)...");
+  Serial.print("Ethernet(DHCP) init...");
   if (Ethernet.begin(mac) == 0) {
     Serial.println(" Failed");
     return false;
@@ -247,46 +204,41 @@ bool initEthernet() {
     Serial.println(" DHCP timeout");
     return false;
   }
-  Serial.print(" OK, IP: ");
+  Serial.print(" Success, IP: ");
   Serial.println(Ethernet.localIP());
   return true;
 }
 
 // ----------------------------------------------------------------
 void manageNetworks() {
-  // ----- Ethernet -----
+  // ----- ETHERNET (independent retry) -----
   if (!ethernetReady) {
-    if (millis() - lastNetworkRetry < 10000) return;
-    lastNetworkRetry = millis();
-    if (initEthernet()) {
-      ethernetReady = true;
-      if (!firebaseReady) initFirebase();
-      else setFirebaseClient();
+    if (millis() - lastEthernetRetry >= ETHERNET_RETRY_INTERVAL) {
+      lastEthernetRetry = millis();
+      if (initEthernet()) {
+        ethernetReady = true;
+        if (!firebaseReady) initFirebase();
+        else setFirebaseClient();
+      }
     }
   } else {
     Ethernet.maintain();
     if ((uint32_t)Ethernet.localIP() == INADDR_NONE) {
       Serial.println("Ethernet lost");
       ethernetReady = false;
-      networkReady = false;
-      firebaseReady = false;
-      setFirebaseClient();
+      // Do not clear firebaseReady immediately – let WiFi take over
+      if (!wifiReady) {
+        firebaseReady = false;
+        networkReady = false;
+      }
+      setFirebaseClient(); // switch to WiFi if available
     }
   }
 
-  // ----- WiFi (fallback) -----
-  if (!ethernetReady) {
-    if (wifiReady) {
-      if (WiFi.status() != WL_CONNECTED) {
-        wifiReady = false;
-        networkReady = false;
-        firebaseReady = false;
-        Serial.println("WiFi lost");
-        setFirebaseClient();
-      }
-    } else {
-      if (millis() - lastNetworkRetry < 5000) return;
-      lastNetworkRetry = millis();
+  // ----- WIFI (independent, tried even if Ethernet is ready) -----
+  if (!wifiReady) {
+    if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL) {
+      lastWifiRetry = millis();
       Serial.println("Connecting to WiFi...");
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
       unsigned long start = millis();
@@ -304,8 +256,20 @@ void manageNetworks() {
         wifiReady = false;
       }
     }
+  } else {
+    // WiFi was connected – check if still alive
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("WiFi lost");
+      wifiReady = false;
+      if (!ethernetReady) {
+        firebaseReady = false;
+        networkReady = false;
+      }
+      setFirebaseClient();
+    }
   }
 
+  // ---- networkReady = true if at least one interface is up ----
   networkReady = (ethernetReady || wifiReady);
   if (!networkReady) {
     firebaseReady = false;
@@ -333,18 +297,18 @@ bool processLoRaPacket() {
   }
 
   FirebaseJson json;
-  json.set("sensor1_moisture", payload.sensor1_moisture);
-  json.set("sensor2_moisture", payload.sensor2_moisture);
-  json.set("sensor3_moisture", payload.sensor3_moisture);
-  json.set("sensor1_seq", payload.sensor1_seq);
-  json.set("sensor2_seq", payload.sensor2_seq);
-  json.set("sensor3_seq", payload.sensor3_seq);
+  json.set("SR1", payload.sensor1_moisture);
+  json.set("SR2", payload.sensor2_moisture);
+  json.set("SR3", payload.sensor3_moisture);
+  json.set("SR1_Seq", payload.sensor1_seq);
+  json.set("SR2_Seq", payload.sensor2_seq);
+  json.set("SR#_Seq", payload.sensor3_seq);
   json.set("timestamp", millis());
 
   bool sent = false;
   if (networkReady && firebaseReady) {
     if (Firebase.RTDB.setJSON(&fbdo, "/sensor_data", &json)) {
-      Serial.println("Data sent to Firebase");
+      Serial.println("Sent to remote: Done");
       sent = true;
     } else {
       Serial.printf("Firebase error: %s\n", fbdo.errorReason().c_str());
@@ -358,8 +322,6 @@ bool processLoRaPacket() {
       Serial.println("Data saved to SPIFFS (offline)");
     }
   }
-
-  updateDisplay(&payload, true);
   return true;
 }
 
@@ -367,50 +329,41 @@ bool processLoRaPacket() {
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\n[BOOT] LoRa → Firebase Gateway");
+  Serial.println("\n[BOOT] LoRa → Firebase Gateway (Eth+WiFi)");
 
-  Heltec.begin(true, false, true, true, LORA_FREQUENCY);
-  Heltec.display->flipScreenVertically();
-  Heltec.display->clear();
-  Heltec.display->setFont(ArialMT_Plain_16);
-  Heltec.display->drawString(0, 0, "Initialising");
-  Heltec.display->display();
+  // ---- Heltec initialisation: display OFF ----
+  Heltec.begin(false, false, true, true, LORA_FREQUENCY);
 
   if (!initSPIFFS()) {
-    Heltec.display->clear();
-    Heltec.display->drawString(0, 0, "SPIFFS Error");
-    Heltec.display->display();
+    Serial.println("SPIFFS Error – halting");
     while (1);
   }
 
   // ---- LoRa (Heltec driver) ----
-  SPI.begin(5, 19, 27, 18);   // sets SCK=5, MOSI=27, MISO=19, CS=18
+  SPI.begin(5, 19, 27, 18);
   LoRa.setPins(18, 14, 26);
   if (!LoRa.begin(LORA_FREQUENCY, true)) {
     Serial.println("LoRa init failed");
-    Heltec.display->clear();
-    Heltec.display->drawString(0, 0, "LoRa Error");
-    Heltec.display->display();
     while (1);
   }
   LoRa.setSyncWord(LORA_SYNC_WORD);
   LoRa.setSpreadingFactor(LORA_SPREADING);
   LoRa.enableCrc();
-  Serial.println("LoRa ready");
+  Serial.println("LoRa init done");
 
-  // ---- SD card (same bus) ----
+  // ---- SD card ----
   sdReady = initSD();
 
-  // ---- Network ----
+  // ---- Network (both interfaces start independently) ----
   WiFi.mode(WIFI_STA);
   ethernetReady = false;
   wifiReady = false;
   networkReady = false;
   firebaseReady = false;
-  lastNetworkRetry = millis();
+  lastEthernetRetry = millis();
+  lastWifiRetry = millis();
 
-  updateDisplay(nullptr, false);
-  Serial.println("Gateway ready");
+  Serial.println("Gateway init Done");
 }
 
 // ----------------------------------------------------------------
@@ -421,7 +374,6 @@ void loop() {
   if (networkReady && firebaseReady && (millis() - lastUploadAttempt > UPLOAD_INTERVAL)) {
     lastUploadAttempt = millis();
     uploadPendingFiles();
-    updateDisplay(nullptr, false);
   }
 
   delay(10);
