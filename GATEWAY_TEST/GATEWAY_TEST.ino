@@ -9,8 +9,8 @@
 //  🔑 CONFIGURATION
 // ================================================================
 
-#define WIFI_SSID       "PHIL|Raider"
-#define WIFI_PASSWORD   "RaiderR.06"
+#define WIFI_SSID       "Starlink"//"PHIL|Raider"
+#define WIFI_PASSWORD   "QwerTy123!"//"RaiderR.06"
 
 #define FIREBASE_API_KEY        "AIzaSyCFKl63zj4vTfxZquEKdjkSyE2qqizkZcw"
 #define FIREBASE_PROJECT_ID     "irriguage-lorawan"
