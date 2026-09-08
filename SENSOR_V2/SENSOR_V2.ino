@@ -7,7 +7,7 @@
 // ------------------- CONFIGURATION -------------------
 #define MOISTURE_PIN     0          // ADC pin for moisture sensor
 #define SENSOR_ID        1          // unique ID for this sensor node
-#define WAKEUP_INTERVAL  15         // seconds between readings
+#define WAKEUP_INTERVAL  10         // seconds between readings
 
 // RGB LED configuration (WS2812)
 #define RGB_PIN          8          // GPIO8 (built‑in RGB on ESP32-C3 Super Mini)
