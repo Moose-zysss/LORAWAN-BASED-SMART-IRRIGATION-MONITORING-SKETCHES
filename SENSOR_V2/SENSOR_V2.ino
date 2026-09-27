@@ -1,132 +1,142 @@
+/**
+ * @file    SENSOR_NODE_2.ino
+ * @brief   ESP32-C3 deep-sleep soil moisture sensor with ESP-NOW uplink
+ * @version 1.1.0
+ *
+ * Sends a 16-byte SensorData packet to the Heltec V4 gateway every
+ * WAKEUP_INTERVAL seconds via ESP-NOW, then returns to deep sleep.
+ */
+
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
-#include <Adafruit_NeoPixel.h>   // For RGB LED – install via Library Manager
+#include <Adafruit_NeoPixel.h>
 
 // ------------------- CONFIGURATION -------------------
-#define MOISTURE_PIN     0          // ADC pin for moisture sensor
-#define SENSOR_ID        1          // unique ID for this sensor node
-#define WAKEUP_INTERVAL  10         // seconds between readings
+#define MOISTURE_PIN       0
+#define SENSOR_ID          1
+#define WAKEUP_INTERVAL    10      // seconds
 
-// RGB LED configuration (WS2812)
-#define RGB_PIN          8          // GPIO8 (built‑in RGB on ESP32-C3 Super Mini)
-#define NUM_LEDS         1          // one LED
-#define LED_BRIGHTNESS   20         // 0–255, keep low to save power
+// Must match ESP_NOW_CHANNEL on the gateway
+#define ESP_NOW_CHANNEL    1
 
-// Receiver MAC address (your Heltec LoRa32 gateway)
-uint8_t receiverMac[] = {0x88, 0x13, 0xBF, 0xFD, 0x44, 0x98};   // CHANGE THIS!
-// -----------------------------------------------------
+// RGB LED (ESP32-C3 Super Mini built-in)
+#define RGB_PIN            8
+#define NUM_LEDS           1
+#define LED_BRIGHTNESS     20
 
-// Data structure sent over ESP‑NOW
+// ==== REPLACE WITH YOUR GATEWAY MAC (printed at boot) ====
+uint8_t receiverMac[] = {0x10, 0xBD, 0xA3, 0x5B, 0x02, 0x30};
+// =========================================================
+
+// Wire format — MUST match the gateway byte-for-byte (16 bytes).
 typedef struct {
-  int sensor_id;
-  int raw_adc;
-  int battery_mv;      // -1 if not used
-  unsigned int seq_num;
+    int          sensor_id;
+    int          raw_adc;
+    int          battery_mv;   // -1 = not measured
+    unsigned int seq_num;
 } SensorData;
 
-SensorData myData;
+static_assert(sizeof(SensorData) == 16, "Wire format must be 16 bytes");
 
-// RTC memory keeps sequence number across deep‑sleep cycles
+SensorData myData;
 RTC_DATA_ATTR unsigned int sequence = 0;
 
-// NeoPixel object
 Adafruit_NeoPixel pixels(NUM_LEDS, RGB_PIN, NEO_GRB + NEO_KHZ800);
 
-// Flags for send status
-volatile bool sendDone = false;
+volatile bool sendDone    = false;
 volatile bool sendSuccess = false;
 
-// ESP‑NOW send callback
 void onDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
-  sendDone = true;
-  sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
+    sendDone    = true;
+    sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
 }
 
-// ===== HELPER FUNCTION: Set RGB colour =====
 void setRGB(uint8_t r, uint8_t g, uint8_t b) {
-  pixels.setBrightness(LED_BRIGHTNESS);
-  pixels.setPixelColor(0, pixels.Color(r, g, b));
-  pixels.show();
+    pixels.setBrightness(LED_BRIGHTNESS);
+    pixels.setPixelColor(0, pixels.Color(r, g, b));
+    pixels.show();
 }
 
 void setup() {
-  Serial.begin(115200);
-  delay(1000);
-  Serial.println("\n[BOOT] ESP32-C3 Sensor Node (RGB)");
-
-  // 1. Initialise RGB LED – turn it blue to indicate awake
-  pixels.begin();
-  setRGB(0, 0, 50);       // dim blue = awake
-  Serial.println("RGB LED: BLUE – awake");
-
-  // 2. Read moisture sensor (12‑bit ADC)
-  analogReadResolution(12);
-  int raw = analogRead(MOISTURE_PIN);
-  Serial.print("Moisture ADC: "); Serial.println(raw);
-
-  // 3. Prepare data packet
-  myData.sensor_id = SENSOR_ID;
-  myData.raw_adc = raw;
-  myData.battery_mv = -1;   // battery not measured
-  myData.seq_num = sequence++;
-
-  // 4. Wi‑Fi and ESP‑NOW initialisation
-  WiFi.mode(WIFI_STA);
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP‑NOW init failed");
-    setRGB(50, 0, 0);        // red = error
+    Serial.begin(115200);
     delay(1000);
-    ESP.restart();
-  }
-  esp_now_register_send_cb(onDataSent);
+    Serial.printf("\n[BOOT] ESP32-C3 Sensor Node #%d\n", SENSOR_ID);
 
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, receiverMac, 6);
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-    Serial.println("Peer add failed");
-    setRGB(50, 0, 0);        // red = error
-    delay(1000);
-    ESP.restart();
-  }
+    // 1. RGB LED — blue = awake
+    pixels.begin();
+    setRGB(0, 0, 50);
 
-  // 5. Send data
-  sendDone = false;
-  sendSuccess = false;
-  esp_err_t err = esp_now_send(receiverMac, (uint8_t*)&myData, sizeof(myData));
-  if (err != ESP_OK) {
-    Serial.println("esp_now_send failed");
-    setRGB(50, 0, 0);        // red = send error
-  }
+    // 2. Read moisture sensor (12-bit ADC), average 8 samples
+    analogReadResolution(12);
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) {
+        sum += analogRead(MOISTURE_PIN);
+        delay(2);
+    }
+    int raw = (int)(sum / 8);
+    Serial.printf("Moisture ADC: %d (avg of 8)\n", raw);
 
-  // 6. Wait for callback (max 500 ms)
-  unsigned long start = millis();
-  while (!sendDone && (millis() - start) < 500) {
-    delay(1);
-  }
+    // 3. Build packet
+    myData.sensor_id  = SENSOR_ID;
+    myData.raw_adc    = raw;
+    myData.battery_mv = -1;
+    myData.seq_num    = sequence++;
 
-  // 7. Indicate result with RGB
-  if (sendSuccess) {
-    Serial.println("Send success");
-    setRGB(0, 50, 0);        // green = success
-    delay(200);
-  } else {
-    Serial.println("Send failed or timeout");
-    setRGB(50, 0, 0);        // red = failure
-    delay(200);
-  }
+    // 4. WiFi + ESP-NOW  — pin the channel explicitly
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    delay(100);                                  // let the radio settle
 
-  // 8. Turn off RGB and go to deep sleep
-  setRGB(0, 0, 0);           // off
-  Serial.println("RGB OFF – sleeping");
-  Serial.printf("Going to deep sleep for %d seconds\n", WAKEUP_INTERVAL);
-  esp_sleep_enable_timer_wakeup(WAKEUP_INTERVAL * 1000000LL);
-  esp_deep_sleep_start();
+    esp_err_t chErr = esp_wifi_set_channel(ESP_NOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    if (chErr != ESP_OK) {
+        Serial.printf("Channel set failed: %d\n", chErr);
+    }
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW init failed");
+        setRGB(50, 0, 0); delay(1000); ESP.restart();
+    }
+    esp_now_register_send_cb(onDataSent);
+
+    esp_now_peer_info_t peerInfo = {};
+    memcpy(peerInfo.peer_addr, receiverMac, 6);
+    peerInfo.channel = ESP_NOW_CHANNEL;          // explicit, not 0
+    peerInfo.encrypt = false;
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+        Serial.println("Peer add failed");
+        setRGB(50, 0, 0); delay(1000); ESP.restart();
+    }
+
+    // 5. Send
+    sendDone    = false;
+    sendSuccess = false;
+    esp_err_t err = esp_now_send(receiverMac, (uint8_t*)&myData, sizeof(myData));
+    if (err != ESP_OK) {
+        Serial.printf("esp_now_send failed: %d\n", err);
+        setRGB(50, 0, 0);
+    }
+
+    // 6. Wait for TX callback (max 500 ms)
+    unsigned long start = millis();
+    while (!sendDone && (millis() - start) < 500) delay(1);
+
+    // 7. Result indicator
+    if (sendSuccess) {
+        Serial.println("Send success");
+        setRGB(0, 50, 0); delay(200);
+    } else {
+        Serial.println("Send failed or timeout");
+        setRGB(50, 0, 0); delay(200);
+    }
+
+    // 8. Sleep
+    setRGB(0, 0, 0);
+    Serial.printf("Deep sleep for %d s (next seq=%u)\n",
+                  WAKEUP_INTERVAL, sequence);
+    esp_sleep_enable_timer_wakeup((uint64_t)WAKEUP_INTERVAL * 1000000ULL);
+    esp_deep_sleep_start();
 }
 
-void loop() {
-  // Not used – everything runs once per wake‑up
-}
+void loop() {}
