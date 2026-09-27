@@ -28,3 +28,4 @@ credentials.h
 secrets.h
 
 libraries/
+GATEWAY_V4TEST/secret.h
