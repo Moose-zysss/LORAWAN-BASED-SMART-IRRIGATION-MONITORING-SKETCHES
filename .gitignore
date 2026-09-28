@@ -29,3 +29,4 @@ secrets.h
 
 libraries/
 GATEWAY_V4TEST/secret.h
+GATEWAY_main/secret.h

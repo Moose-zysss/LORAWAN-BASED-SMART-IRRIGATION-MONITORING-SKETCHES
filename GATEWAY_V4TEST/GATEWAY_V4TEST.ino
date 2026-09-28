@@ -1,44 +1,31 @@
 /**
- * @file    Heltec_Firestore_Gateway.ino
- * @brief   LoRa -> Cloud Firestore bridge for Heltec WiFi LoRa 32 V4.3
- * @version 1.1.0
- *
- * Receives the 9-byte LoRaPayload broadcast by SENSOR_NODE_2.ino and
- * patches Cloud Firestore's sensors/IRR-12345 document with the latest
- * moisture readings. Queues readings to SPIFFS whenever Wi-Fi or
- * Firestore is unavailable and replays them once back online. Status is
- * shown on the built-in SSD1306 OLED. Nothing in loop() blocks.
+ * @file    GATEWAY_V4TEST.ino
+ * @brief   LoRa -> Cloud Firestore bridge over W5500 Ethernet (Heltec WiFi LoRa 32 V4.3)
+ * @version 1.2.0
  *
  * ------------------------------------------------------------------
  * REQUIRED secret.h CONTENT
  * ------------------------------------------------------------------
- *   #define WIFI_SSID               "your-ssid"
- *   #define WIFI_PASSWORD           "your-pass"
- *
  *   #define FIREBASE_PROJECT_ID     "your-project-id"
  *   #define FIREBASE_CLIENT_EMAIL   "gw@your-project-id.iam.gserviceaccount.com"
  *   #define FIREBASE_PRIVATE_KEY    "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
  *   #define FIRESTORE_DATABASE_ID   "(default)"
  *   #define FIRESTORE_COLLECTION    "sensors"
- *
- *   // Document ID that this gateway owns. One gateway = one doc.
  *   #define GATEWAY_DEVICE_ID       "IRR-12345"
  * ------------------------------------------------------------------
- *
- * The Firestore write is an explicit patch with a document mask, so the
- * fields owned by other devices (humidity, pump1_active, pump2_active,
- * pump3_active) are NEVER touched by this sketch.
  */
 
 #include <Arduino.h>
 #include <RadioLib.h>
 #include <U8g2lib.h>
 #include <Wire.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include <SPI.h>
+#include <Ethernet_Generic.h>
 #include <SPIFFS.h>
 #include <Preferences.h>
 #include <time.h>
+#include <WiFi.h>          // only to force WIFI_OFF
+#include <ESP_SSLClient.h> // mobizt TLS wrapper
 
 // FirebaseClient (mobizt) feature flags - MUST precede the include.
 #define ENABLE_FIRESTORE
@@ -52,9 +39,10 @@
 // =========================================================================
 //  CONFIGURATION
 // =========================================================================
-#define FW_VERSION          "1.1.0"
+#define FW_VERSION          "1.2.0"
 #define SERIAL_BAUD         115200
 
+// ---- LoRa (SX1262) ------------------------------------------------------
 #define LORA_FREQ_MHZ       868.0
 #define LORA_BW_KHZ         125.0
 #define LORA_SF             12
@@ -64,7 +52,6 @@
 #define LORA_PREAMBLE_LEN   8
 #define LORA_TCXO_VOLTAGE   3.3
 
-// Heltec WiFi LoRa 32 V4 / V4.3 pinout (SX1262 + SSD1306)
 #define LORA_NSS            8
 #define LORA_SCK            9
 #define LORA_MOSI           10
@@ -75,17 +62,33 @@
 #define FEM_EN              2
 #define FEM_PA              46
 
+// ---- OLED ---------------------------------------------------------------
 #define OLED_SDA            17
 #define OLED_SCL            18
 #define OLED_RST            21
 #define VEXT_PIN            36
 
+// ---- W5500 Ethernet -----------------------------------------------------
+#define ETH_SCK             5
+#define ETH_MOSI            6
+#define ETH_MISO            7
+#define ETH_CS              4
+#define ETH_RST             3
+
+static byte ethMac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+static IPAddress ethStaticIP(192, 168, 1, 177);
+static IPAddress ethStaticGW(192, 168, 1, 1);
+static IPAddress ethStaticMask(255, 255, 255, 0);
+static IPAddress ethStaticDNS(192, 168, 1, 1);
+
+// ---- Sensor / protocol --------------------------------------------------
 #define SENSOR_COUNT        3
 #define INVALID_MOISTURE    0xFF
 
+// ---- Timing -------------------------------------------------------------
 #define DISPLAY_UPDATE_MS   1000UL
 #define SENSOR_TIMEOUT_MS   30000UL
-#define WIFI_RETRY_MS       10000UL
+#define NET_RETRY_MS        10000UL
 #define FLUSH_RETRY_MS      4000UL
 #define NTP_RESYNC_MS       (6UL * 3600UL * 1000UL)
 #define MAX_QUEUE_BYTES     200000UL
@@ -110,9 +113,13 @@ static_assert(sizeof(LoRaPayload) == 9,
               "LoRaPayload must be 9 bytes; check SENSOR_NODE_2.ino");
 
 // =========================================================================
-//  GLOBALS - radio / display
+//  GLOBALS - buses / radio / display
 // =========================================================================
-SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
+// Dedicated SPI bus for the SX1262, so the default SPI bus is free for
+// the W5500.
+SPIClass loraSPI(HSPI);
+SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSPI);
+
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, OLED_RST, OLED_SCL, OLED_SDA);
 
 volatile bool loraFlag = false;
@@ -128,37 +135,41 @@ struct LastPacketInfo {
 } lastPacket = {};
 
 // =========================================================================
-//  GLOBALS - Wi-Fi / time
+//  GLOBALS - Ethernet / time
 // =========================================================================
-uint32_t lastWifiAttempt = 0;
-bool     wasConnected    = false;
-bool     ntpSynced       = false;
-uint32_t lastNtpSync     = 0;
+uint32_t lastNetAttempt = 0;
+bool     wasConnected   = false;
+bool     ntpSynced      = false;
+uint32_t lastNtpSync    = 0;
 
 // =========================================================================
 //  GLOBALS - Firebase / Firestore  (mobizt FirebaseClient 2.x)
 // =========================================================================
 ServiceAuth        sa_auth(FIREBASE_CLIENT_EMAIL, FIREBASE_PROJECT_ID,
-                            FIREBASE_PRIVATE_KEY, 3000);
+                           FIREBASE_PRIVATE_KEY, 3000);
 FirebaseApp        app;
-WiFiClientSecure   ssl_client;
+
+// TLS over the W5500: raw EthernetClient wrapped by ESP_SSLClient.
+EthernetClient     eth_client;
+ESP_SSLClient      ssl_client;
+
 using AsyncClient = AsyncClientClass;
 AsyncClient        aClient(ssl_client);
 Firestore::Documents Docs;
 
-volatile bool firestoreBusy          = false;
-size_t        pendingConsumedBytes   = 0;
+volatile bool firestoreBusy        = false;
+size_t        pendingConsumedBytes = 0;
 
 // =========================================================================
 //  GLOBALS - offline queue + record-id counter
 // =========================================================================
 Preferences prefs;
-uint32_t    nextRecordId         = 1;
-uint32_t    recordsSinceCheckpt  = 0;
-uint32_t    queuedCount          = 0;
-uint32_t    droppedCount         = 0;
-uint32_t    lastFlushAttempt     = 0;
-uint32_t    lastDisplayUpdate    = 0;
+uint32_t    nextRecordId        = 1;
+uint32_t    recordsSinceCheckpt = 0;
+uint32_t    queuedCount         = 0;
+uint32_t    droppedCount        = 0;
+uint32_t    lastFlushAttempt    = 0;
+uint32_t    lastDisplayUpdate   = 0;
 
 // =========================================================================
 //  PROTOTYPES
@@ -166,7 +177,9 @@ uint32_t    lastDisplayUpdate    = 0;
 void setupPins();
 void setupDisplay();
 void setupLoRa();
-void serviceWifi();
+void setupEthernet();
+void serviceEthernet();
+bool ethernetUp();
 void syncTimeBlocking(uint32_t timeoutMs);
 String isoTimestampNow();
 void handlePacket(const LoRaPayload &p, float rssi, float snr);
@@ -187,11 +200,17 @@ void handleError(const char *msg);
 void setup() {
     Serial.begin(SERIAL_BAUD);
     delay(1000);
-    Serial.printf("\n[BOOT] Heltec Firestore Gateway v%s\n", FW_VERSION);
+    Serial.printf("\n[BOOT] Heltec Firestore Gateway (W5500) v%s\n", FW_VERSION);
+
+    // Kill the ESP32-S3 Wi-Fi radio. On Heltec V4.x the SX1262 and the
+    // ESP32 share one antenna; leaving Wi-Fi up starves the LoRa front end.
+    WiFi.mode(WIFI_OFF);
+    WiFi.disconnect(true);
 
     setupPins();
     setupDisplay();
     setupLoRa();
+    setupEthernet();
 
     // ---- offline queue + record-id counter ----
     prefs.begin("gwstate", false);
@@ -205,32 +224,21 @@ void setup() {
         Serial.printf("[QUEUE] %u record(s) pending from a previous session\n", queuedCount);
     }
 
-    // ---- Wi-Fi: bounded one-time wait; ongoing reconnects are non-blocking ----
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.print("[WiFi] Connecting");
-    uint32_t wifiStart = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 20000UL) {
-        Serial.print(".");
-        delay(250);
-    }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-        wasConnected = true;
-        Serial.printf("[WiFi] Connected, IP=%s\n", WiFi.localIP().toString().c_str());
-        // Blocking NTP sync so the FIRST JWT has a valid iat and exp.
-        // Without this, FirebaseClient signs with time=0 and Google
-        // rejects every token with code=-119.
+    // ---- Bounded one-time NTP wait so the first JWT has a valid iat/exp.
+    if (ethernetUp()) {
         syncTimeBlocking(15000);
     } else {
-        Serial.println("[WiFi] Not connected yet - will keep retrying in loop().");
-        Serial.println("[WiFi] Readings will be queued to flash until then.");
+        Serial.println("[NTP] Skipping blocking sync - Ethernet not up yet.");
     }
 
-    // ---- Firebase / Firestore ----
+    // ---- TLS transport ----
+    // ESP_SSLClient wraps the EthernetClient. setInsecure() disables
+    // certificate verification for simplicity; production should pin CAs.
+    ssl_client.setClient(&eth_client);
     ssl_client.setInsecure();
+    ssl_client.setBufferSizes(1024, 1024);   // RX, TX (tune to taste)
+
+    // ---- Firebase / Firestore ----
     initializeApp(aClient, app, getAuth(sa_auth), authDebugCallback, "authTask");
     app.getApp<Firestore::Documents>(Docs);
 
@@ -244,13 +252,10 @@ void setup() {
 void loop() {
     app.loop(); // pumps Firebase auth + async Firestore tasks
 
-    // Keep FirebaseClient's JWT signer fed with the current wall clock.
-    // Cheap to call, and it recovers automatically after the NTP resync
-    // window or any Wi-Fi drop.
     time_t nowSec = time(nullptr);
     if (nowSec > 100000) app.setTime(nowSec);
 
-    serviceWifi();
+    serviceEthernet();
 
     // ---- LoRa RX ----
     if (loraFlag) {
@@ -276,7 +281,7 @@ void loop() {
     }
 
     // ---- periodic NTP resync ----
-    if (WiFi.status() == WL_CONNECTED && millis() - lastNtpSync > NTP_RESYNC_MS) {
+    if (ethernetUp() && millis() - lastNtpSync > NTP_RESYNC_MS) {
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
         lastNtpSync = millis();
     }
@@ -301,10 +306,6 @@ void setupPins() {
     digitalWrite(VEXT_PIN, LOW);   // enable OLED + sensor rail
     delay(10);
 
-    // V4/V4.3 shares one antenna between the SX1262 and the ESP32-S3 Wi-Fi
-    // radio. Leave the FEM disabled for RX-only operation, otherwise the
-    // antenna is parked on the LoRa path and Wi-Fi association becomes
-    // unreliable or silently fails.
     pinMode(FEM_EN, OUTPUT);
     digitalWrite(FEM_EN, LOW);
     pinMode(FEM_PA, OUTPUT);
@@ -322,7 +323,7 @@ void setupDisplay() {
 }
 
 void setupLoRa() {
-    SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
+    loraSPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
 
     Serial.print("[LoRa] Init SX1262... ");
     int state = radio.begin(
@@ -359,17 +360,72 @@ void setupLoRa() {
 }
 
 // =========================================================================
-//  WI-FI  (non-blocking reconnect state machine)
+//  W5500 ETHERNET SETUP
 // =========================================================================
-void serviceWifi() {
-    if (WiFi.status() == WL_CONNECTED) {
+void setupEthernet() {
+    // Hardware reset (as in the reference sketch).
+    pinMode(ETH_RST, OUTPUT);
+    digitalWrite(ETH_RST, LOW);  delay(10);
+    digitalWrite(ETH_RST, HIGH); delay(250);
+
+    // Default SPI bus -> W5500.
+    SPI.begin(ETH_SCK, ETH_MISO, ETH_MOSI, ETH_CS);
+    pinMode(ETH_CS, OUTPUT);
+    digitalWrite(ETH_CS, HIGH);
+
+    Ethernet.init(ETH_CS);
+    delay(200);
+
+    Serial.print("[ETH] Requesting DHCP");
+    uint32_t start = millis();
+    bool gotIp = false;
+    while (millis() - start < 20000UL) {
+        if (Ethernet.begin(ethMac) != 0 && Ethernet.localIP() != IPAddress(0,0,0,0)) {
+            gotIp = true;
+            break;
+        }
+        Serial.print(".");
+        delay(500);
+    }
+    Serial.println();
+
+    if (!gotIp) {
+        Serial.println("[ETH] DHCP failed - falling back to static IP");
+        Ethernet.begin(ethMac, ethStaticIP, ethStaticDNS, ethStaticGW, ethStaticMask);
+        delay(500);
+    }
+
+    Serial.printf("[ETH] IP=%s  GW=%s  Mask=%s\n",
+                  Ethernet.localIP().toString().c_str(),
+                  Ethernet.gatewayIP().toString().c_str(),
+                  Ethernet.subnetMask().toString().c_str());
+
+    if (ethernetUp()) {
+        wasConnected = true;
+    } else {
+        Serial.println("[ETH] Link not up yet - will keep trying in loop().");
+        Serial.println("[ETH] Readings will be queued to flash until then.");
+    }
+}
+
+// =========================================================================
+//  ETHERNET SERVICE  (non-blocking link / DHCP maintenance)
+// =========================================================================
+bool ethernetUp() {
+    if (Ethernet.linkStatus() != LinkON) return false;
+    IPAddress ip = Ethernet.localIP();
+    return !(ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0);
+}
+
+void serviceEthernet() {
+    Ethernet.maintain();
+
+    if (ethernetUp()) {
         if (!wasConnected) {
             wasConnected = true;
-            Serial.printf("[WiFi] Connected, IP=%s\n", WiFi.localIP().toString().c_str());
+            Serial.printf("[ETH] Link UP, IP=%s\n",
+                          Ethernet.localIP().toString().c_str());
             if (!ntpSynced) {
-                // Kick off SNTP; the resulting time will be picked up by
-                // loop()'s app.setTime() as soon as the clock is valid.
-                // Deliberately NOT calling app.setTime() here.
                 configTime(0, 0, "pool.ntp.org", "time.nist.gov");
                 lastNtpSync = millis();
             }
@@ -379,14 +435,13 @@ void serviceWifi() {
 
     if (wasConnected) {
         wasConnected = false;
-        Serial.println("[WiFi] Connection lost - will retry.");
+        Serial.println("[ETH] Link lost - will retry.");
     }
 
-    if (millis() - lastWifiAttempt >= WIFI_RETRY_MS) {
-        lastWifiAttempt = millis();
-        Serial.println("[WiFi] Retrying connection...");
-        WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    if (millis() - lastNetAttempt >= NET_RETRY_MS) {
+        lastNetAttempt = millis();
+        Serial.println("[ETH] Re-acquiring DHCP...");
+        Ethernet.begin(ethMac);
     }
 }
 
@@ -399,8 +454,8 @@ void syncTimeBlocking(uint32_t timeoutMs) {
         delay(200);
     }
     Serial.println();
-    ntpSynced = time(nullptr) >= 100000;
-    lastNtpSync = millis();
+    ntpSynced    = time(nullptr) >= 100000;
+    lastNtpSync  = millis();
 
     if (ntpSynced) {
         app.setTime(time(nullptr));
@@ -555,17 +610,10 @@ uint32_t queueCountLines() {
 
 // =========================================================================
 //  FIRESTORE UPLINK
-//
-//  Every queued reading is written to the SAME document:
-//      sensors/IRR-12345
-//  using a PATCH with an explicit mask, so only these fields are touched:
-//      sensor1_moisture, sensor2_moisture, sensor3_moisture, timestamp
-//  Fields written by other devices (humidity, pump1_active, ...) are
-//  preserved untouched.
 // =========================================================================
 void tryFlushQueue() {
     if (firestoreBusy) return;
-    if (WiFi.status() != WL_CONNECTED) return;
+    if (!ethernetUp()) return;
     if (!app.ready()) return;
     if (queuedCount == 0) return;
     if (millis() - lastFlushAttempt < FLUSH_RETRY_MS) return;
@@ -589,9 +637,6 @@ void tryFlushQueue() {
 
     String ts = rec["ts"] | "";
 
-    // ---- Build the Firestore document ----
-    // Use the generic Values::Value type so the document can hold
-    // a mix of integer and timestamp fields.
     Document<Values::Value> doc;
     doc.add("sensor1_moisture", Values::Value(Values::IntegerValue((int)rec["s1"])));
     doc.add("sensor2_moisture", Values::Value(Values::IntegerValue((int)rec["s2"])));
@@ -603,7 +648,6 @@ void tryFlushQueue() {
         maskFields += ",timestamp";
     }
 
-    // ---- Update mask ----
     PatchDocumentOptions patchOptions{
         DocumentMask(maskFields),
         DocumentMask(),
@@ -615,7 +659,6 @@ void tryFlushQueue() {
     pendingConsumedBytes = consumed;
     firestoreBusy = true;
 
-    // The patch function requires Document<Values::Value>&
     Docs.patch(aClient,
                Firestore::Parent(FIREBASE_PROJECT_ID),
                documentPath,
@@ -634,9 +677,6 @@ void firestoreCallback(AsyncResult &aResult) {
         int code = aResult.error().code();
         Serial.printf("[Firestore] task=%s FAILED code=%d msg=%s\n",
                       aResult.uid().c_str(), code, aResult.error().message().c_str());
-        // 404 means the doc doesn't exist yet - patch semantics here still
-        // create it, so treat as delivered only if the message says so.
-        // 409 is reserved for createDocument collisions (not used here).
         if (code == 409) delivered = true;
     } else if (aResult.available()) {
         Serial.printf("[Firestore] task=%s OK\n", aResult.uid().c_str());
@@ -652,10 +692,6 @@ void firestoreCallback(AsyncResult &aResult) {
 
 // =========================================================================
 //  FIREBASE AUTH CALLBACK
-//
-//  Called by FirebaseClient whenever the ServiceAuth token is refreshed,
-//  fails, or reports an error. We only need to log it; the library uses
-//  app.ready() to gate Firestore writes, so no state machine is required.
 // =========================================================================
 void authDebugCallback(AsyncResult &aResult) {
     if (!aResult.isResult()) return;
@@ -698,10 +734,10 @@ void updateDisplay() {
     }
 
     char statusBuf[32];
-    bool wifiOk = (WiFi.status() == WL_CONNECTED);
-    bool fbOk   = app.ready();
-    snprintf(statusBuf, sizeof(statusBuf), "Wi-Fi:%s  FB:%s",
-             wifiOk ? "OK" : "--", fbOk ? "OK" : "--");
+    bool ethOk = ethernetUp();
+    bool fbOk  = app.ready();
+    snprintf(statusBuf, sizeof(statusBuf), "ETH:%s  FB:%s",
+             ethOk ? "OK" : "--", fbOk ? "OK" : "--");
     display.drawStr(0, y, statusBuf);
     y += 11;
 

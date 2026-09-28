@@ -1,22 +1,18 @@
 #include <SPI.h>
+#include <SD.h>
 #include <Ethernet_Generic.h>
 
-// ---- SAFE pins for Heltec WiFi LoRa 32 V4.3 ----
-#define W5500_SCK   5
-#define W5500_MOSI  6
-#define W5500_MISO  7
-#define W5500_CS    4
-#define W5500_RST   3
+#define SPI_SCK   5
+#define SPI_MOSI  6
+#define SPI_MISO  7
+#define W5500_CS  4
+#define W5500_RST 3
+#define SD_CS     21    
 
-// ---- Network config ----
 byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
-IPAddress staticIP(192, 168, 1, 177);   // Fallback if DHCP fails
-IPAddress gateway (192, 168, 1, 1);
-IPAddress subnet  (255, 255, 255, 0);
-
+IPAddress ip(192, 168, 1, 177);
 EthernetServer server(80);
 
-// Quick SPI sanity check before initializing the library
 bool w5500Present() {
   SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
   digitalWrite(W5500_CS, LOW);
@@ -30,84 +26,55 @@ bool w5500Present() {
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("\n=== W5500 Ethernet Test ===");
+  Serial.println("\n=== Combined W5500 + SD Test ===");
 
-  // ---- Hardware reset ----
+  // W5500 hardware reset
   pinMode(W5500_RST, OUTPUT);
-  digitalWrite(W5500_RST, LOW);
-  delay(10);
-  digitalWrite(W5500_RST, HIGH);
-  delay(250);
+  digitalWrite(W5500_RST, LOW);  delay(10);
+  digitalWrite(W5500_RST, HIGH); delay(250);
 
-  // ---- SPI + Ethernet init ----
-  SPI.begin(W5500_SCK, W5500_MISO, W5500_MOSI);
-  pinMode(W5500_CS, OUTPUT);
-  digitalWrite(W5500_CS, HIGH);
+  // Shared SPI bus
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
+  pinMode(W5500_CS, OUTPUT); digitalWrite(W5500_CS, HIGH);
+  pinMode(SD_CS,   OUTPUT); digitalWrite(SD_CS,   HIGH);
+
+  // Init W5500
   Ethernet.init(W5500_CS);
   delay(200);
+  Serial.println(w5500Present() ? "W5500 OK" : "W5500 FAIL");
 
-  if (!w5500Present()) {
-    Serial.println("ERROR: W5500 not detected on SPI.");
-    return;
+  // Init SD
+  if (SD.begin(SD_CS, SPI, 4000000)) {
+    Serial.println("SD OK");
+  } else {
+    Serial.println("SD FAIL");
   }
-  Serial.println("W5500 detected (VERSIONR = 0x04)");
 
-  // ---- DHCP with fallback to static ----
-  Serial.println("Attempting DHCP...");
-  if (Ethernet.begin(mac) == 0) {
-    Serial.println("DHCP failed -> using static IP");
-    Ethernet.begin(mac, staticIP, gateway, gateway, subnet);
-  }
+  // Start Ethernet
+  if (Ethernet.begin(mac) == 0) Ethernet.begin(mac, ip);
   delay(500);
-
-  if (Ethernet.hardwareStatus() == EthernetNoHardware) {
-    Serial.println("ERROR: Ethernet hardware not found.");
-    return;
-  }
-  if (Ethernet.linkStatus() == LinkOFF) {
-    Serial.println("WARNING: Ethernet cable not connected.");
-  }
-
-  // ---- Print config ----
-  Serial.print("IP:      "); Serial.println(Ethernet.localIP());
-  Serial.print("Subnet:  "); Serial.println(Ethernet.subnetMask());
-  Serial.print("Gateway: "); Serial.println(Ethernet.gatewayIP());
-  Serial.print("DNS:     "); Serial.println(Ethernet.dnsServerIP());
-
+  Serial.print("Ethernet IP: "); Serial.println(Ethernet.localIP());
   server.begin();
-  Serial.println("HTTP server started on port 80");
-  Serial.print("Open in browser: http://");
-  Serial.println(Ethernet.localIP());
 }
 
 void loop() {
   EthernetClient client = server.available();
   if (client) {
-    Serial.println("Client connected");
-    bool currentLineIsBlank = true;
+    boolean blank = true;
     while (client.connected()) {
       if (client.available()) {
         char c = client.read();
-        Serial.write(c);
-        if (c == '\n' && currentLineIsBlank) {
+        if (c == '\n' && blank) {
           client.println("HTTP/1.1 200 OK");
           client.println("Content-Type: text/html");
-          client.println("Connection: close");
-          client.println();
-          client.println("<!DOCTYPE html><html><body>");
-          client.println("<h1>Heltec V4.3 + W5500 OK</h1>");
-          client.println("<p>Ethernet is working over SPI.</p>");
-          client.println("</body></html>");
+          client.println("Connection: close\r\n");
+          client.println("<h1>Gateway Online</h1>");
           break;
         }
-        currentLineIsBlank = (c == '\n') ? true : (c != '\r' ? false : currentLineIsBlank);
+        blank = (c == '\n') ? true : (c != '\r' ? false : blank);
       }
     }
-    delay(1);
-    client.stop();
-    Serial.println("Client disconnected");
+    delay(1); client.stop();
   }
-
-  // Keep DHCP lease alive
   Ethernet.maintain();
 }
