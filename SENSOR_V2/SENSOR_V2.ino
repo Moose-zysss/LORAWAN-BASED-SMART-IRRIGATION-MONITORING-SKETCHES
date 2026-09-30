@@ -27,7 +27,7 @@
 #define LED_BRIGHTNESS     20
 
 // ==== REPLACE WITH YOUR GATEWAY MAC (printed at boot) ====
-uint8_t receiverMac[] = {0x10, 0xBD, 0xA3, 0x5B, 0x3E, 0x84};
+uint8_t receiverMac[] = {0x10, 0xBD, 0xA3, 0x5B, 0x02, 0x30};
 // =========================================================
 
 // Wire format — MUST match the gateway byte-for-byte (16 bytes).
