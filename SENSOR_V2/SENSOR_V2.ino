@@ -16,7 +16,7 @@
 // ------------------- CONFIGURATION -------------------
 #define MOISTURE_PIN       0
 #define SENSOR_ID          1
-#define WAKEUP_INTERVAL    10      // seconds
+#define WAKEUP_INTERVAL    15      // seconds
 
 // Must match ESP_NOW_CHANNEL on the gateway
 #define ESP_NOW_CHANNEL    1
