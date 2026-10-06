@@ -10,6 +10,7 @@
  * - OLED_RST is GPIO21; GPIO47 is intentionally used for SD CS so SD
  *   transactions do not reset the OLED.
  * - Moisture values outside 0..100, including 0xFF, are normalized to 0%.
+ * - Next task: Integrate BLE for bluetooth casting
  */
 
 #include <Arduino.h>
