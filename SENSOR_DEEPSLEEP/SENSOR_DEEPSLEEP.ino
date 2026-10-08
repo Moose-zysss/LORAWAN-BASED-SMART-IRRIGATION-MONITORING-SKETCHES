@@ -6,7 +6,7 @@
 // ------------------- CONFIGURATION -------------------
 #define MOISTURE_PIN     0
 #define SENSOR_ID        3          // unique ID for this sensor node
-#define WAKEUP_INTERVAL  15         // seconds (1 minute)
+#define WAKEUP_INTERVAL  20         // seconds (1 minute)
 
 // Blue LED (built‑in on many ESP32 boards, adjust pin for your board)
 #define LED_PIN          8          // for ESP32-C3 Super Mini, often GPIO8 – change if needed
