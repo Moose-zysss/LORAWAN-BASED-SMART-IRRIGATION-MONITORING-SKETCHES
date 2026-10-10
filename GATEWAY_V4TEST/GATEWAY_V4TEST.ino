@@ -49,7 +49,7 @@
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 // =============================== CONFIG ===============================
-#define FW_VERSION          "1.6.0-HISTORY"
+#define FW_VERSION          "1.7.0-HISTORY-ONLY"
 
 // 1 = print the first bytes of every HTTPS request (Authorization redacted).
 // Set to 0 once Firestore writes are confirmed working.
@@ -105,7 +105,6 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define NTP_LOCAL_PORT      2390
 #define NTP_UNIX_DELTA      2208988800UL
 #define MIN_VALID_EPOCH     100000UL
-#define CHECKPOINT_EVERY_N  25
 
 #define ETH_POLL_MS         100UL
 #define DHCP_TIMEOUT_MS     1500UL
@@ -119,7 +118,10 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 #define SD_MOUNT_HZ         4000000UL
 #define SD_FAST_HZ          0UL
-#define MAX_QUEUE_BYTES     2000000UL
+
+// 1 = keep sending the newest packet to the real-time document (RAM only, no queue).
+// 0 = never write the real-time document; only /history is written.
+#define LIVE_UPLOAD         1
 
 // ---- Historical 10-minute averages -> /history/<device>/records/<windowStart> ----
 #define HISTORY_COLLECTION          "history"
@@ -134,12 +136,6 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define HISTORY_MAX_QUEUE_BYTES     1000000UL
 #define HISTORY_RAM_SLOTS           12
 #define HISTORY_LINE_MAX            96
-
-#define RAM_QUEUE_SLOTS     16
-#define RAM_LINE_MAX        224
-
-static const char *QUEUE_FILE     = "/queue.jsonl";
-static const char *QUEUE_TMP_FILE = "/queue.tmp";
 
 // =============================== PACKET ===============================
 typedef struct __attribute__((packed)) {
@@ -339,27 +335,24 @@ int verifyExpectedS2 = 0;
 int verifyExpectedS3 = 0;
 int verifyExpectedHumidity = -1;
 bool verifyExpectedPump[3] = {false, false, false};
-size_t pendingConsumedBytes = 0;
 uint32_t activeTaskId = 0;
 uint32_t firestoreSentAt = 0;
 uint32_t firestoreCooldownUntil = 0;
 static const uint32_t FIRESTORE_TLS_COOLDOWN_MS = 250UL;
 
 Preferences prefs;
-uint32_t nextRecordId = 1;
-uint32_t recordsSinceCheckpt = 0;
-uint32_t queuedCount = 0;
-uint32_t droppedCount = 0;
 uint32_t lastFlushAttempt = 0;
 uint32_t lastDisplayUpdate = 0;
 
 bool sdReady = false;
-uint32_t queueHead = 0;
-uint32_t deliveredSinceCkpt = 0;
 
-char ramQueue[RAM_QUEUE_SLOTS][RAM_LINE_MAX];
-uint8_t ramHead = 0;
-uint8_t ramCount = 0;
+// Newest packet only, RAM only (no queue). Used for the live document.
+struct LiveSample {
+    bool pending;
+    uint8_t s1, s2, s3, hum, pf;
+    char ts[21];
+};
+LiveSample live = {};
 
 // =============================== PROTOTYPES ===============================
 void setupPins();
@@ -390,27 +383,9 @@ void startFirebaseIfReady();
 
 void serviceLora();
 void handlePacket(const LoRaPayload &p, float rssi, float snr);
-uint32_t allocateRecordId();
-
-bool queueAppend(const String &line);
-bool queuePeekFirst(String &line, size_t &consumedBytes);
-void queueRemoveFirst(size_t consumedBytes);
-uint32_t queueCountLines();
-
-bool sdQueueAppend(const String &line);
-bool sdQueuePeekFirst(String &line, size_t &consumedBytes);
-void sdQueueRemoveFirst(size_t consumedBytes);
-uint32_t sdQueueCountLines();
-bool sdQueueCompact();
-void sdQueueReset();
-void sdQueueRecover();
-
-bool ramQueueAppend(const String &line);
-bool ramQueuePeekFirst(String &line);
-void ramQueuePop();
 
 void noteUplinkFailure();
-void tryFlushQueue();
+void tryFlushLive();
 void authDebugCallback(AsyncResult &aResult);
 void firestoreCallback(AsyncResult &aResult);
 void firestoreVerifyCallback(AsyncResult &aResult);
@@ -437,16 +412,10 @@ void setup() {
     logKeySanity();
 
     prefs.begin("gwstate", false);
-    nextRecordId = prefs.getUInt("nextId", 1);
-    Serial.printf("[NVS] Resuming record id counter at %u\n",
-                  (unsigned)nextRecordId);
 
     setupSharedBus();
     setupSd();
     historyBegin();
-
-    Serial.printf("[QUEUE] %u record(s) pending from a previous session (%s)\n",
-                  (unsigned)queuedCount, sdReady ? "SD" : "RAM only");
 
     wifiTls.setInsecure();
 
@@ -520,7 +489,7 @@ void loop() {
 
     startFirebaseIfReady();
     serviceFirestoreTransportReset();
-    tryFlushQueue();
+    tryFlushLive();
     tryFlushHistory();
     serviceFirestoreVerifyRequest();
     logAuthWait();
@@ -671,8 +640,6 @@ void setupSd() {
                   (unsigned)(SD.cardSize() / (1024ULL * 1024ULL)));
 
     sdReady = true;
-    sdQueueRecover();
-    queuedCount = queueCountLines();
 }
 
 // =============================== UPLINK ===============================
@@ -1192,326 +1159,15 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
         rssi,
         snr);
 
-    uint32_t rid = allocateRecordId();
-
-    JsonDocument doc;
-
-    doc["rid"] = rid;
-    doc["s1"] = s1;
-    doc["s2"] = s2;
-    doc["s3"] = s3;
-    doc["q1"] = p.sensor1_seq;
-    doc["q2"] = p.sensor2_seq;
-    doc["q3"] = p.sensor3_seq;
-    doc["h"] = p.humidity;
-    doc["pf"] = p.pump_flags;
-    doc["rssi"] = rssi;
-    doc["snr"] = snr;
-    doc["up"] = millis();
-    doc["ts"] = isoTimestampNow();
-
-    String line;
-    serializeJson(doc, line);
-
-    if (queueAppend(line)) {
-        queuedCount++;
-    } else {
-        droppedCount++;
-
-        Serial.printf(
-            "[QUEUE] Full or write failed - record r%u dropped "
-            "(total dropped: %u)\n",
-            (unsigned)rid,
-            (unsigned)droppedCount);
-    }
-}
-
-uint32_t allocateRecordId() {
-    uint32_t id = nextRecordId++;
-
-    if (++recordsSinceCheckpt >= CHECKPOINT_EVERY_N) {
-        prefs.putUInt("nextId", nextRecordId);
-        recordsSinceCheckpt = 0;
-    }
-
-    return id;
-}
-
-// =============================== QUEUE ===============================
-bool queueAppend(const String &line) {
-    return sdReady ?
-        sdQueueAppend(line) :
-        ramQueueAppend(line);
-}
-
-bool queuePeekFirst(String &line, size_t &consumedBytes) {
-    if (sdReady)
-        return sdQueuePeekFirst(line, consumedBytes);
-
-    consumedBytes = 0;
-    return ramQueuePeekFirst(line);
-}
-
-void queueRemoveFirst(size_t consumedBytes) {
-    if (sdReady)
-        sdQueueRemoveFirst(consumedBytes);
-    else
-        ramQueuePop();
-}
-
-uint32_t queueCountLines() {
-    return sdReady ? sdQueueCountLines() : 0;
-}
-
-// =============================== SD QUEUE ===============================
-bool sdQueueAppend(const String &line) {
-    File f = SD.open(QUEUE_FILE, FILE_APPEND);
-    if (!f) return false;
-
-    if (f.size() > MAX_QUEUE_BYTES) {
-        f.close();
-
-        if (queueHead == 0 || !sdQueueCompact())
-            return false;
-
-        f = SD.open(QUEUE_FILE, FILE_APPEND);
-        if (!f) return false;
-    }
-
-    size_t n = f.println(line);
-    f.close();
-
-    return n > 0;
-}
-
-bool sdQueuePeekFirst(String &line, size_t &consumedBytes) {
-    if (!SD.exists(QUEUE_FILE))
-        return false;
-
-    File f = SD.open(QUEUE_FILE, FILE_READ);
-    if (!f) return false;
-
-    bool found = false;
-
-    if (f.seek(queueHead)) {
-        while (f.available()) {
-            line = f.readStringUntil('\n');
-            consumedBytes = f.position();
-            line.trim();
-
-            if (line.length() > 0) {
-                found = true;
-                break;
-            }
-        }
-    }
-
-    f.close();
-
-    if (!found)
-        sdQueueReset();
-
-    return found;
-}
-
-void sdQueueRemoveFirst(size_t consumedBytes) {
-    queueHead = (uint32_t)consumedBytes;
-
-    File f = SD.open(QUEUE_FILE, FILE_READ);
-    size_t total = f ? f.size() : 0;
-
-    if (f) f.close();
-
-    if (queueHead >= total) {
-        sdQueueReset();
-        return;
-    }
-
-    if (++deliveredSinceCkpt >= CHECKPOINT_EVERY_N) {
-        prefs.putUInt("qhead", queueHead);
-        deliveredSinceCkpt = 0;
-    }
-}
-
-void sdQueueReset() {
-    prefs.putUInt("qhead", 0);
-
-    SD.remove(QUEUE_FILE);
-
-    queueHead = 0;
-    deliveredSinceCkpt = 0;
-}
-
-bool sdQueueCompact() {
-    File src = SD.open(QUEUE_FILE, FILE_READ);
-    if (!src) return false;
-
-    if (!src.seek(queueHead)) {
-        src.close();
-        return false;
-    }
-
-    SD.remove(QUEUE_TMP_FILE);
-
-    File tmp = SD.open(QUEUE_TMP_FILE, FILE_WRITE);
-
-    if (!tmp) {
-        src.close();
-        return false;
-    }
-
-    uint8_t buf[512];
-    bool ok = true;
-
-    while (src.available()) {
-        int n = src.read(buf, sizeof(buf));
-
-        if (n <= 0)
-            break;
-
-        if (tmp.write(buf, (size_t)n) != (size_t)n) {
-            ok = false;
-            break;
-        }
-    }
-
-    src.close();
-    tmp.close();
-
-    if (!ok) {
-        SD.remove(QUEUE_TMP_FILE);
-        return false;
-    }
-
-    prefs.putUInt("qhead", 0);
-
-    SD.remove(QUEUE_FILE);
-
-    if (!SD.rename(QUEUE_TMP_FILE, QUEUE_FILE)) {
-        Serial.println(
-            "[QUEUE] Compaction rename failed - queue.tmp kept "
-            "for recovery at next boot");
-        return false;
-    }
-
-    queueHead = 0;
-    deliveredSinceCkpt = 0;
-
-    Serial.println("[QUEUE] Compacted");
-    return true;
-}
-
-uint32_t sdQueueCountLines() {
-    if (!SD.exists(QUEUE_FILE))
-        return 0;
-
-    File f = SD.open(QUEUE_FILE, FILE_READ);
-    if (!f) return 0;
-
-    uint32_t n = 0;
-
-    if (f.seek(queueHead)) {
-        uint8_t buf[256];
-
-        while (f.available()) {
-            int r = f.read(buf, sizeof(buf));
-
-            if (r <= 0)
-                break;
-
-            for (int i = 0; i < r; i++)
-                if (buf[i] == '\n') n++;
-        }
-    }
-
-    f.close();
-    return n;
-}
-
-void sdQueueRecover() {
-    bool haveQueue = SD.exists(QUEUE_FILE);
-    bool haveTmp = SD.exists(QUEUE_TMP_FILE);
-
-    if (haveTmp) {
-        if (!haveQueue) {
-            if (SD.rename(QUEUE_TMP_FILE, QUEUE_FILE)) {
-                haveQueue = true;
-                Serial.println(
-                    "[QUEUE] Recovered interrupted compaction");
-            }
-        } else {
-            SD.remove(QUEUE_TMP_FILE);
-        }
-    }
-
-    queueHead = prefs.getUInt("qhead", 0);
-
-    if (!haveQueue) {
-        if (queueHead != 0)
-            prefs.putUInt("qhead", 0);
-
-        queueHead = 0;
-        return;
-    }
-
-    File f = SD.open(QUEUE_FILE, FILE_READ);
-    size_t size = f ? f.size() : 0;
-    bool needsNewline = false;
-
-    if (f && size > 0) {
-        f.seek(size - 1);
-        needsNewline = (f.read() != '\n');
-    }
-
-    if (f) f.close();
-
-    if (queueHead > size)
-        queueHead = 0;
-
-    if (needsNewline) {
-        File a = SD.open(QUEUE_FILE, FILE_APPEND);
-
-        if (a) {
-            a.print('\n');
-            a.close();
-        }
-    }
-}
-
-// =============================== RAM QUEUE ===============================
-bool ramQueueAppend(const String &line) {
-    if (ramCount >= RAM_QUEUE_SLOTS ||
-        line.length() >= RAM_LINE_MAX)
-        return false;
-
-    uint8_t idx =
-        (ramHead + ramCount) % RAM_QUEUE_SLOTS;
-
-    strlcpy(
-        ramQueue[idx],
-        line.c_str(),
-        RAM_LINE_MAX);
-
-    ramCount++;
-    return true;
-}
-
-bool ramQueuePeekFirst(String &line) {
-    if (ramCount == 0)
-        return false;
-
-    line = ramQueue[ramHead];
-    return true;
-}
-
-void ramQueuePop() {
-    if (ramCount == 0)
-        return;
-
-    ramHead =
-        (ramHead + 1) % RAM_QUEUE_SLOTS;
-
-    ramCount--;
+    // Latest packet only, kept in RAM for the live document. Nothing is queued
+    // or written to SD here; history records are built from historyAddSample().
+    live.s1 = s1;
+    live.s2 = s2;
+    live.s3 = s3;
+    live.hum = p.humidity;
+    live.pf = p.pump_flags;
+    strlcpy(live.ts, isoTimestampNow().c_str(), sizeof(live.ts));
+    live.pending = true;
 }
 
 // =============================== FIRESTORE ===============================
@@ -1841,146 +1497,54 @@ static bool firestorePatchRecord(
 }
 
 
-void tryFlushQueue() {
+// -------------------------------------------------------------------------
+// Live update of the existing real-time document (FIRESTORE_COLLECTION/DEVICE).
+// There is NO queue and NO local storage any more: only the newest packet is
+// kept in RAM and sent when the link and Firebase auth are ready. If it can't
+// be sent, the next packet simply replaces it. All offline persistence is done
+// by the 10-minute history records (see HISTORY below).
+// Set LIVE_UPLOAD to 0 to stop touching the real-time document altogether.
+// -------------------------------------------------------------------------
+#if LIVE_UPLOAD
+void tryFlushLive() {
+    if (!live.pending) return;
+
     if (firestoreCooldownUntil != 0) {
         if ((int32_t)(firestoreCooldownUntil - millis()) > 0)
             return;
-
         firestoreCooldownUntil = 0;
     }
 
-    if (firestoreBusy) {
-        // Kept as a safety guard for the existing gateway state machine. The
-        // actual write/verify transaction below is synchronous and therefore
-        // cannot overlap another Firestore write.
-        return;
-    }
-
+    if (firestoreBusy) return;
     if (!isOnline()) return;
     if (!firebaseStarted || !app.ready()) return;
-    if (queuedCount == 0) return;
 
     if (millis() - lastFlushAttempt < FLUSH_RETRY_MS)
         return;
-
     lastFlushAttempt = millis();
 
-    String line;
-    size_t consumed = 0;
+    const int s1 = live.s1;
+    const int s2 = live.s2;
+    const int s3 = live.s3;
+    const int hum = live.hum;
+    const bool humValid = (hum != INVALID_HUMIDITY);
+    bool expectedPump[3];
+    for (int i = 0; i < 3; i++)
+        expectedPump[i] = ((live.pf >> i) & 1) != 0;
 
-    if (!queuePeekFirst(line, consumed)) {
-        queuedCount = 0;
-        return;
+    static const char *pumpNames[3] = {
+        "pump1_active", "pump2_active", "pump3_active"
+    };
+
+    // 255 = node had no valid humidity: leave the cloud value untouched.
+    String maskFields = "sensor1_moisture,sensor2_moisture,sensor3_moisture";
+    if (humValid) maskFields += ",humidity";
+    for (int i = 0; i < 3; i++) {
+        maskFields += ",";
+        maskFields += pumpNames[i];
     }
-
-    JsonDocument rec;
-    DeserializationError err = deserializeJson(rec, line);
-
-    if (err) {
-        Serial.printf(
-            "[QUEUE] Corrupt line dropped: %s\n",
-            err.c_str());
-
-        queueRemoveFirst(consumed);
-
-        if (queuedCount > 0)
-            queuedCount--;
-
-        return;
-    }
-
-    String ts = rec["ts"] | "";
-
-    Document<Values::Value> doc;
-    String maskFields;
-    bool haveField = false;
-
-    int s1 = normalizeMoisture((uint8_t)(rec["s1"] | 0));
-    int s2 = normalizeMoisture((uint8_t)(rec["s2"] | 0));
-    int s3 = normalizeMoisture((uint8_t)(rec["s3"] | 0));
-
-    doc.add(
-        "sensor1_moisture",
-        Values::Value(Values::IntegerValue(s1)));
-    maskFields += "sensor1_moisture";
-    haveField = true;
-
-    doc.add(
-        "sensor2_moisture",
-        Values::Value(Values::IntegerValue(s2)));
-    maskFields += ",sensor2_moisture";
-
-    doc.add(
-        "sensor3_moisture",
-        Values::Value(Values::IntegerValue(s3)));
-    maskFields += ",sensor3_moisture";
-
-    int hum = rec["h"] | 255;
-
-    // 255 means that the node had no valid humidity reading. In that case the
-    // gateway intentionally leaves the existing Firestore humidity untouched.
-    if (hum != INVALID_HUMIDITY) {
-        if (haveField) maskFields += ",";
-
-        doc.add(
-            "humidity",
-            Values::Value(Values::IntegerValue(hum)));
-
-        maskFields += "humidity";
-        haveField = true;
-    }
-
-    bool expectedPump[3] = {false, false, false};
-
-    // Pump states are included only when the queued record contains pf.
-    // Older SD records without pf therefore preserve existing cloud pump data.
-    if (!rec["pf"].isNull()) {
-        int pf = rec["pf"] | 0;
-
-        static const char *pumpNames[3] = {
-            "pump1_active",
-            "pump2_active",
-            "pump3_active"
-        };
-
-        for (int i = 0; i < 3; i++) {
-            expectedPump[i] = ((pf >> i) & 1) != 0;
-
-            if (haveField) maskFields += ",";
-
-            doc.add(
-                pumpNames[i],
-                Values::Value(
-                    Values::BooleanValue(expectedPump[i])));
-
-            maskFields += pumpNames[i];
-            haveField = true;
-        }
-    }
-
-    if (ts.length() > 0) {
-        if (haveField) maskFields += ",";
-
-        doc.add(
-            "timestamp",
-            Values::Value(Values::TimestampValue(ts)));
-
-        maskFields += "timestamp";
-        haveField = true;
-    }
-
-    if (!haveField) {
-        Serial.printf(
-            "[Firestore] r%u has no valid fields - removing from queue\n",
-            (unsigned)rec["rid"]);
-
-        queueRemoveFirst(consumed);
-
-        if (queuedCount > 0)
-            queuedCount--;
-
-        return;
-    }
+    const bool haveTs = live.ts[0] != '\0';
+    if (haveTs) maskFields += ",timestamp";
 
     // Firestore REST body (integerValue is a decimal STRING in the REST API).
     String bodyJson;
@@ -1990,15 +1554,12 @@ void tryFlushQueue() {
         f["sensor1_moisture"]["integerValue"] = String(s1);
         f["sensor2_moisture"]["integerValue"] = String(s2);
         f["sensor3_moisture"]["integerValue"] = String(s3);
-        if (hum != INVALID_HUMIDITY)
+        if (humValid)
             f["humidity"]["integerValue"] = String(hum);
-        if (!rec["pf"].isNull()) {
-            static const char *pn[3] = {"pump1_active","pump2_active","pump3_active"};
-            for (int i = 0; i < 3; i++)
-                f[pn[i]]["booleanValue"] = expectedPump[i];
-        }
-        if (ts.length() > 0)
-            f["timestamp"]["timestampValue"] = ts;
+        for (int i = 0; i < 3; i++)
+            f[pumpNames[i]]["booleanValue"] = expectedPump[i];
+        if (haveTs)
+            f["timestamp"]["timestampValue"] = String(live.ts);
         serializeJson(bj, bodyJson);
     }
 
@@ -2006,32 +1567,21 @@ void tryFlushQueue() {
         String(FIRESTORE_COLLECTION) + "/" + GATEWAY_DEVICE_ID;
 
     Serial.printf(
-        "[Firestore] TARGET project=%s database=(default) path=%s\n",
-        FIREBASE_PROJECT_ID,
-        documentPath.c_str());
-
-    Serial.printf(
-        "[Firestore] WRITE task=%u queue=%u link=%s fields=%s values=(%d,%d,%d,H=%d,P=%d%d%d)\n",
+        "[Firestore] LIVE task=%u link=%s path=%s values=(%d,%d,%d,H=%d,P=%d%d%d)\n",
         (unsigned)(activeTaskId + 1),
-        (unsigned)queuedCount,
         activeUplink(),
-        maskFields.c_str(),
+        documentPath.c_str(),
         s1, s2, s3,
-        (hum != INVALID_HUMIDITY) ? hum : -1,
+        humValid ? hum : -1,
         expectedPump[0] ? 1 : 0,
         expectedPump[1] ? 1 : 0,
         expectedPump[2] ? 1 : 0);
 
-    pendingConsumedBytes = consumed;
     activeTaskId++;
     firestoreSentAt = millis();
     firestoreBusy = true;
     firestoreOpPhase = FS_OP_PATCH;
 
-    // The synchronous PATCH response is the commit proof. Firestore returns the
-    // document as committed by the PATCH operation, so an additional immediate
-    // GET is deliberately NOT used here. This removes the exact failure mode of
-    // the old callback->GET chain where the GET could observe the pre-write state.
     const uint8_t MAX_WRITE_ATTEMPTS = 2;
     bool verified = false;
 
@@ -2039,19 +1589,13 @@ void tryFlushQueue() {
          attempt <= MAX_WRITE_ATTEMPTS && !verified;
          attempt++) {
 
-        Serial.printf(
-            "[Firestore] WRITE attempt %u/%u\n",
-            (unsigned)attempt,
-            (unsigned)MAX_WRITE_ATTEMPTS);
+        Serial.printf("[Firestore] WRITE attempt %u/%u\n",
+                      (unsigned)attempt, (unsigned)MAX_WRITE_ATTEMPTS);
 
         verified = firestorePatchRecord(
-            documentPath,
-            maskFields,
-            bodyJson,
-            s1,
-            s2,
-            s3,
-            (hum != INVALID_HUMIDITY) ? hum : -1,
+            documentPath, maskFields, bodyJson,
+            s1, s2, s3,
+            humValid ? hum : -1,
             expectedPump);
 
         if (!verified && isPermanentHttpError(lastWriteHttpCode)) {
@@ -2070,23 +1614,17 @@ void tryFlushQueue() {
     }
 
     if (verified) {
-        queueRemoveFirst(pendingConsumedBytes);
-
-        if (queuedCount > 0)
-            queuedCount--;
-
+        // Only clear if no newer packet replaced it meanwhile (cannot happen
+        // today because the write is synchronous, but keeps the intent explicit).
+        live.pending = false;
         ethFailStreak = 0;
         firestoreCooldownUntil = millis() + FIRESTORE_TLS_COOLDOWN_MS;
-        Serial.printf(
-            "[Firestore] WRITE COMMITTED + VERIFIED; queue remaining=%u\n",
-            (unsigned)queuedCount);
+        Serial.println("[Firestore] LIVE WRITE COMMITTED + VERIFIED");
     } else {
         Serial.println(
-            "[Firestore] WRITE NOT VERIFIED - record remains queued for retry");
+            "[Firestore] LIVE WRITE NOT VERIFIED - will retry with the newest packet");
 
         if (isPermanentHttpError(lastWriteHttpCode)) {
-            // The link works (Google answered). Do not blame/flip the uplink;
-            // back off so a bad request does not hammer the API.
             firestoreCooldownUntil = millis() + 30000UL;
         } else {
             noteUplinkFailure();
@@ -2100,6 +1638,9 @@ void tryFlushQueue() {
     firestoreOpPhase = FS_OP_IDLE;
     firestoreTransportResetPending = true;
 }
+#else
+void tryFlushLive() {}
+#endif
 
 // =============================== HISTORY ===============================
 // Firestore layout (separate from the real-time document):
@@ -2406,7 +1947,7 @@ void historyAddSample(const LoRaPayload &p) {
     hw.pump |= (p.pump_flags & 0x07);   // OR: any pump on at any point in the window
 }
 
-// ---- upload (independent of tryFlushQueue; shares only the TLS transport) ----
+// ---- upload (independent of tryFlushLive; shares only the TLS transport) ----
 static bool firestoreHistoryPatch(const String &docPath, const String &maskCsv,
                                   const String &body,
                                   int expM, int expH, bool expP) {
@@ -2558,7 +2099,7 @@ void firestoreCallback(AsyncResult &aResult) {
 }
 
 void serviceFirestoreVerifyRequest() {
-    // Verification is now completed synchronously inside tryFlushQueue().
+    // Verification is now completed synchronously inside tryFlushLive().
 }
 
 void firestoreVerifyCallback(AsyncResult &aResult) {
@@ -2668,9 +2209,9 @@ void updateDisplay() {
     snprintf(
         queueBuf,
         sizeof(queueBuf),
-        "Q:%u D:%u %s",
-        (unsigned)queuedCount,
-        (unsigned)droppedCount,
+        "HQ:%u D:%u %s",
+        (unsigned)histQueued,
+        (unsigned)histDropped,
         sdReady ? "SD" : "RAM");
 
     display.drawStr(0, y, queueBuf);
