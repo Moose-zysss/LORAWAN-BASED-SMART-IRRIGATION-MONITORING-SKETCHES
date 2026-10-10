@@ -49,7 +49,7 @@
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 // =============================== CONFIG ===============================
-#define FW_VERSION          "1.5.0-RAW-REST"
+#define FW_VERSION          "1.6.0-HISTORY"
 
 // 1 = print the first bytes of every HTTPS request (Authorization redacted).
 // Set to 0 once Firestore writes are confirmed working.
@@ -120,6 +120,20 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define SD_MOUNT_HZ         4000000UL
 #define SD_FAST_HZ          0UL
 #define MAX_QUEUE_BYTES     2000000UL
+
+// ---- Historical 10-minute averages -> /history/<device>/records/<windowStart> ----
+#define HISTORY_COLLECTION          "history"
+#define HISTORY_SUBCOLLECTION       "records"
+#define HISTORY_WINDOW_S            600UL
+#define HISTORY_MIN_EPOCH           1704067200UL  // 2024-01-01: clock must be NTP-synced
+#define HISTORY_PARTIAL_GRACE_S     30UL          // first window after boot may start this late
+#define HISTORY_UPLOAD_PARTIAL      0             // 1 = also upload the partial first window
+#define HISTORY_MOISTURE_MASK       0x07          // bit0..2 = sensors 1..3 pooled into averageMoisture
+#define HISTORY_FLUSH_RETRY_MS      4000UL
+#define HISTORY_BAD_REQUEST_LIMIT   3             // drop a record after this many HTTP 400s
+#define HISTORY_MAX_QUEUE_BYTES     1000000UL
+#define HISTORY_RAM_SLOTS           12
+#define HISTORY_LINE_MAX            96
 
 #define RAM_QUEUE_SLOTS     16
 #define RAM_LINE_MAX        224
@@ -406,6 +420,11 @@ void serviceFirestoreTransportReset();
 void updateDisplay();
 void handleError(const char *msg);
 
+void historyBegin();
+void serviceHistoryWindow();
+void historyAddSample(const LoRaPayload &p);
+void tryFlushHistory();
+
 // =============================== SETUP ===============================
 void setup() {
     Serial.begin(SERIAL_BAUD);
@@ -424,6 +443,7 @@ void setup() {
 
     setupSharedBus();
     setupSd();
+    historyBegin();
 
     Serial.printf("[QUEUE] %u record(s) pending from a previous session (%s)\n",
                   (unsigned)queuedCount, sdReady ? "SD" : "RAM only");
@@ -489,6 +509,7 @@ void loop() {
 
     serviceUplink();
     serviceTime();
+    serviceHistoryWindow();
 
 #if ETH_SELFTEST
     if (!ethSelfTestDone && !firebaseStarted && activeLink == UPLINK_ETH) {
@@ -500,6 +521,7 @@ void loop() {
     startFirebaseIfReady();
     serviceFirestoreTransportReset();
     tryFlushQueue();
+    tryFlushHistory();
     serviceFirestoreVerifyRequest();
     logAuthWait();
 
@@ -1141,6 +1163,8 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     const uint8_t s1 = normalizeMoisture(p.sensor1_moisture);
     const uint8_t s2 = normalizeMoisture(p.sensor2_moisture);
     const uint8_t s3 = normalizeMoisture(p.sensor3_moisture);
+
+    historyAddSample(p);   // raw packet: validity judged before normalization
 
     lastPacket.moisture[1] = s1;
     lastPacket.moisture[2] = s2;
@@ -2075,6 +2099,452 @@ void tryFlushQueue() {
     firestoreBusy = false;
     firestoreOpPhase = FS_OP_IDLE;
     firestoreTransportResetPending = true;
+}
+
+// =============================== HISTORY ===============================
+// Firestore layout (separate from the real-time document):
+//   /history/<GATEWAY_DEVICE_ID>                      device doc (never written here)
+//   /history/<GATEWAY_DEVICE_ID>/records/<winStart>   one doc per completed window
+// <winStart> = UTC epoch seconds of the window start, aligned to 600 s. The
+// PATCH is an upsert on a deterministic path, so retries / reboots / replays
+// of the same window can never create duplicates.
+// Fields: averageMoisture(int) averageHumidity(int) pumpStatus(bool)
+//         historyTimeStamp(timestamp = window END, UTC).
+// pumpStatus is a boolean: true if ANY pump was on in ANY packet during the window.
+
+struct HistoryWindow {
+    bool     active;
+    bool     partial;
+    uint32_t start;
+    uint32_t moistSum, moistCnt;
+    uint32_t humSum, humCnt;
+    uint8_t  pump;
+};
+static HistoryWindow hw = {};
+static bool histFirstWindow = true;
+
+static const char *HIST_FILE = "/history.jsonl";
+static const char *HIST_TMP  = "/history.tmp";
+static uint32_t histHead = 0;
+static uint32_t histQueued = 0;
+static uint32_t histDropped = 0;
+static uint32_t lastHistFlush = 0;
+static uint32_t histCooldownUntil = 0;
+static uint8_t  histBadCount = 0;
+
+static char histRam[HISTORY_RAM_SLOTS][HISTORY_LINE_MAX];
+static uint8_t histRamHead = 0;
+static uint8_t histRamCount = 0;
+
+static String histIso(uint32_t e) {
+    time_t t = (time_t)e;
+    struct tm tmInfo;
+    gmtime_r(&t, &tmInfo);
+    char buf[25];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmInfo);
+    return String(buf);
+}
+
+// ---- local persistence (own file + own NVS key, independent of queue.jsonl) ----
+static void histSdReset() {
+    prefs.putUInt("hhead", 0);
+    SD.remove(HIST_FILE);
+    histHead = 0;
+}
+
+static bool histSdCompact() {
+    File src = SD.open(HIST_FILE, FILE_READ);
+    if (!src) return false;
+    if (!src.seek(histHead)) { src.close(); return false; }
+
+    SD.remove(HIST_TMP);
+    File tmp = SD.open(HIST_TMP, FILE_WRITE);
+    if (!tmp) { src.close(); return false; }
+
+    uint8_t buf[256];
+    bool ok = true;
+    while (src.available()) {
+        int n = src.read(buf, sizeof(buf));
+        if (n <= 0) break;
+        if (tmp.write(buf, (size_t)n) != (size_t)n) { ok = false; break; }
+    }
+    src.close();
+    tmp.close();
+
+    if (!ok) { SD.remove(HIST_TMP); return false; }
+
+    prefs.putUInt("hhead", 0);
+    SD.remove(HIST_FILE);
+    histHead = 0;
+    if (!SD.rename(HIST_TMP, HIST_FILE)) {
+        Serial.println("[HIST] Compaction rename failed - history.tmp kept for recovery at boot");
+        return false;
+    }
+    return true;
+}
+
+static bool histQueueAppend(const String &line) {
+    if (!sdReady) {
+        if (histRamCount >= HISTORY_RAM_SLOTS || line.length() >= HISTORY_LINE_MAX)
+            return false;
+        strlcpy(histRam[(histRamHead + histRamCount) % HISTORY_RAM_SLOTS],
+                line.c_str(), HISTORY_LINE_MAX);
+        histRamCount++;
+        return true;
+    }
+
+    File f = SD.open(HIST_FILE, FILE_APPEND);
+    if (!f) return false;
+
+    if (f.size() > HISTORY_MAX_QUEUE_BYTES) {
+        f.close();
+        if (histHead == 0 || !histSdCompact()) return false;
+        f = SD.open(HIST_FILE, FILE_APPEND);
+        if (!f) return false;
+    }
+
+    size_t n = f.println(line);
+    f.close();
+    return n > 0;
+}
+
+static bool histQueuePeek(String &line, size_t &consumed) {
+    if (!sdReady) {
+        consumed = 0;
+        if (histRamCount == 0) return false;
+        line = histRam[histRamHead];
+        return true;
+    }
+
+    if (!SD.exists(HIST_FILE)) return false;
+    File f = SD.open(HIST_FILE, FILE_READ);
+    if (!f) return false;
+
+    bool found = false;
+    if (f.seek(histHead)) {
+        while (f.available()) {
+            line = f.readStringUntil('\n');
+            consumed = f.position();
+            line.trim();
+            if (line.length() > 0) { found = true; break; }
+        }
+    }
+    f.close();
+
+    if (!found) histSdReset();
+    return found;
+}
+
+static void histQueueRemove(size_t consumed) {
+    if (!sdReady) {
+        if (histRamCount > 0) {
+            histRamHead = (histRamHead + 1) % HISTORY_RAM_SLOTS;
+            histRamCount--;
+        }
+        return;
+    }
+
+    histHead = (uint32_t)consumed;
+    File f = SD.open(HIST_FILE, FILE_READ);
+    size_t total = f ? f.size() : 0;
+    if (f) f.close();
+
+    if (histHead >= total) histSdReset();
+    else prefs.putUInt("hhead", histHead);   // saved on every delivery (1 record / 10 min)
+}
+
+static uint32_t histSdCount() {
+    if (!SD.exists(HIST_FILE)) return 0;
+    File f = SD.open(HIST_FILE, FILE_READ);
+    if (!f) return 0;
+
+    uint32_t n = 0;
+    if (f.seek(histHead)) {
+        uint8_t buf[256];
+        while (f.available()) {
+            int r = f.read(buf, sizeof(buf));
+            if (r <= 0) break;
+            for (int i = 0; i < r; i++)
+                if (buf[i] == '\n') n++;
+        }
+    }
+    f.close();
+    return n;
+}
+
+void historyBegin() {
+    Serial.printf("[HIST] target=%s/%s/%s/<windowStart> window=%us moistureMask=0x%02X\n",
+                  HISTORY_COLLECTION, GATEWAY_DEVICE_ID, HISTORY_SUBCOLLECTION,
+                  (unsigned)HISTORY_WINDOW_S, (unsigned)HISTORY_MOISTURE_MASK);
+
+    if (!sdReady) {
+        Serial.println("[HIST] No SD - RAM ring only (lost on reboot)");
+        return;
+    }
+
+    bool haveQ = SD.exists(HIST_FILE);
+    if (SD.exists(HIST_TMP)) {
+        if (!haveQ) {
+            if (SD.rename(HIST_TMP, HIST_FILE)) {
+                haveQ = true;
+                Serial.println("[HIST] Recovered interrupted compaction");
+            }
+        } else {
+            SD.remove(HIST_TMP);
+        }
+    }
+
+    histHead = prefs.getUInt("hhead", 0);
+
+    if (!haveQ) {
+        if (histHead != 0) prefs.putUInt("hhead", 0);
+        histHead = 0;
+        return;
+    }
+
+    File f = SD.open(HIST_FILE, FILE_READ);
+    size_t size = f ? f.size() : 0;
+    bool needsNewline = false;
+    if (f && size > 0) {
+        f.seek(size - 1);
+        needsNewline = (f.read() != '\n');
+    }
+    if (f) f.close();
+
+    if (histHead > size) histHead = 0;
+
+    if (needsNewline) {   // torn last line from a power cut; it will fail to parse and be dropped
+        File a = SD.open(HIST_FILE, FILE_APPEND);
+        if (a) { a.print('\n'); a.close(); }
+    }
+
+    histQueued = histSdCount();
+    Serial.printf("[HIST] %u record(s) pending from a previous session\n",
+                  (unsigned)histQueued);
+}
+
+// ---- 10-minute window accumulation ----
+static void historyFinalizeWindow() {
+    const uint32_t endEpoch = hw.start + HISTORY_WINDOW_S;
+
+    if (hw.partial && !HISTORY_UPLOAD_PARTIAL) {
+        Serial.printf("[HIST] Window %u partial (boot mid-window) - not recorded\n",
+                      (unsigned)hw.start);
+        return;
+    }
+    if (hw.moistCnt == 0) {
+        Serial.printf("[HIST] Window %u had no valid moisture readings - not recorded\n",
+                      (unsigned)hw.start);
+        return;
+    }
+
+    // Round half up on non-negative integers.
+    const uint32_t avgM = (hw.moistSum + hw.moistCnt / 2) / hw.moistCnt;
+
+    JsonDocument d;
+    d["w"] = hw.start;
+    d["m"] = avgM;
+    if (hw.humCnt > 0)
+        d["h"] = (hw.humSum + hw.humCnt / 2) / hw.humCnt;   // omitted when no valid humidity
+    d["pf"] = hw.pump;
+    d["end"] = endEpoch;
+
+    String line;
+    serializeJson(d, line);
+
+    if (histQueueAppend(line)) {
+        histQueued++;
+        Serial.printf("[HIST] Window %u closed: %s (queued=%u)\n",
+                      (unsigned)hw.start, line.c_str(), (unsigned)histQueued);
+    } else {
+        histDropped++;
+        Serial.printf("[HIST] Window %u could not be stored - dropped (total %u)\n",
+                      (unsigned)hw.start, (unsigned)histDropped);
+    }
+}
+
+void serviceHistoryWindow() {
+    time_t now = time(nullptr);
+    if (now < (time_t)HISTORY_MIN_EPOCH) return;   // no trustworthy clock yet
+    const uint32_t n = (uint32_t)now;
+
+    if (hw.active) {
+        if (n >= hw.start + HISTORY_WINDOW_S) {
+            historyFinalizeWindow();
+            hw.active = false;
+        } else if (n < hw.start) {
+            Serial.println("[HIST] Clock stepped backwards - discarding open window");
+            hw.active = false;
+            histFirstWindow = true;
+        }
+    }
+
+    if (!hw.active) {
+        hw = HistoryWindow{};
+        hw.active = true;
+        hw.start = n - (n % HISTORY_WINDOW_S);
+        hw.partial = histFirstWindow && (n - hw.start) > HISTORY_PARTIAL_GRACE_S;
+        histFirstWindow = false;
+    }
+}
+
+// Called with the RAW packet: validity is judged before normalizeMoisture(),
+// which would turn 0xFF into a fake 0 %.
+void historyAddSample(const LoRaPayload &p) {
+    serviceHistoryWindow();
+    if (!hw.active) return;
+
+    const uint8_t raw[SENSOR_COUNT] = {
+        p.sensor1_moisture, p.sensor2_moisture, p.sensor3_moisture
+    };
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+        if (!((HISTORY_MOISTURE_MASK >> i) & 1)) continue;
+        if (raw[i] <= 100) { hw.moistSum += raw[i]; hw.moistCnt++; }
+    }
+    if (p.humidity <= 100) { hw.humSum += p.humidity; hw.humCnt++; }
+
+    hw.pump |= (p.pump_flags & 0x07);   // OR: any pump on at any point in the window
+}
+
+// ---- upload (independent of tryFlushQueue; shares only the TLS transport) ----
+static bool firestoreHistoryPatch(const String &docPath, const String &maskCsv,
+                                  const String &body,
+                                  int expM, int expH, bool expP) {
+    resetFirestoreTransport();
+    lastWriteHttpCode = 0;
+
+    const uint32_t started = millis();
+    String response;
+    int httpStatus = 0;
+    const bool rawOk = rawFirestorePatch(docPath, maskCsv, body, response, httpStatus);
+
+    if (!rawOk || httpStatus != 200) {
+        lastWriteHttpCode = httpStatus;
+        Serial.printf("[HIST] PATCH FAILED http=%d elapsed=%lu ms\n",
+                      httpStatus, (unsigned long)(millis() - started));
+        if (response.length() > 0) {
+            String brief = response.substring(0, 160);
+            brief.replace("\n", " ");
+            Serial.printf("[HIST] ERROR PAYLOAD (first 160): %s\n", brief.c_str());
+        }
+        return false;
+    }
+
+    JsonDocument json;
+    if (deserializeJson(json, response)) {
+        Serial.println("[HIST] PATCH response is not valid JSON");
+        return false;
+    }
+    JsonObject fields = json["fields"].as<JsonObject>();
+    if (fields.isNull()) {
+        Serial.println("[HIST] PATCH response has no fields");
+        return false;
+    }
+
+    auto getInt = [&](const char *name, int fallback) -> int {
+        JsonVariant v = fields[name]["integerValue"];
+        return v.isNull() ? fallback : v.as<int>();
+    };
+
+    const bool match =
+        getInt("averageMoisture", -9999) == expM &&
+        !fields["pumpStatus"]["booleanValue"].isNull() &&
+        fields["pumpStatus"]["booleanValue"].as<bool>() == expP &&
+        (expH < 0 || getInt("averageHumidity", -9999) == expH) &&
+        !fields["historyTimeStamp"]["timestampValue"].isNull();
+
+    if (!match) {
+        Serial.println("[HIST] PATCH response does not match the queued record");
+        return false;
+    }
+
+    Serial.printf("[HIST] PATCH committed + verified (%lu ms)\n",
+                  (unsigned long)(millis() - started));
+    return true;
+}
+
+void tryFlushHistory() {
+    if (histQueued == 0) return;
+    if (firestoreBusy) return;
+    if (!isOnline() || !firebaseStarted || !app.ready()) return;
+
+    // Honour the shared TLS cooldown but never extend it for the real-time path.
+    if (firestoreCooldownUntil != 0 &&
+        (int32_t)(firestoreCooldownUntil - millis()) > 0) return;
+    if (histCooldownUntil != 0 &&
+        (int32_t)(histCooldownUntil - millis()) > 0) return;
+    if (millis() - lastHistFlush < HISTORY_FLUSH_RETRY_MS) return;
+    lastHistFlush = millis();
+
+    String line;
+    size_t consumed = 0;
+    if (!histQueuePeek(line, consumed)) {
+        histQueued = 0;
+        return;
+    }
+
+    JsonDocument rec;
+    if (deserializeJson(rec, line) || rec["w"].isNull() ||
+        rec["m"].isNull() || rec["end"].isNull()) {
+        Serial.println("[HIST] Corrupt record dropped");
+        histQueueRemove(consumed);
+        if (histQueued > 0) histQueued--;
+        return;
+    }
+
+    const uint32_t w = rec["w"].as<uint32_t>();
+    const int m = rec["m"].as<int>();
+    const bool haveH = !rec["h"].isNull();
+    const int h = haveH ? rec["h"].as<int>() : -1;
+    const bool pumpOn = (((int)(rec["pf"] | 0)) & 0x07) != 0;
+    const String ts = histIso(rec["end"].as<uint32_t>());
+
+    String mask = "averageMoisture";
+    if (haveH) mask += ",averageHumidity";
+    mask += ",pumpStatus,historyTimeStamp";
+
+    String body;
+    {
+        JsonDocument bj;
+        JsonObject f = bj["fields"].to<JsonObject>();
+        f["averageMoisture"]["integerValue"] = String(m);   // REST integers are strings
+        if (haveH) f["averageHumidity"]["integerValue"] = String(h);
+        f["pumpStatus"]["booleanValue"] = pumpOn;
+        f["historyTimeStamp"]["timestampValue"] = ts;
+        serializeJson(bj, body);
+    }
+
+    const String docPath = String(HISTORY_COLLECTION) + "/" + GATEWAY_DEVICE_ID +
+                           "/" + HISTORY_SUBCOLLECTION + "/" + String(w);
+
+    Serial.printf("[HIST] UPLOAD %s link=%s queued=%u avgM=%d avgH=%d pump=%d ts=%s\n",
+                  docPath.c_str(), activeUplink(), (unsigned)histQueued,
+                  m, h, pumpOn ? 1 : 0, ts.c_str());
+
+    firestoreBusy = true;
+    const bool ok = firestoreHistoryPatch(docPath, mask, body, m, h, pumpOn);
+    firestoreBusy = false;
+    firestoreTransportResetPending = true;
+
+    if (ok) {
+        histQueueRemove(consumed);
+        if (histQueued > 0) histQueued--;
+        histBadCount = 0;
+        ethFailStreak = 0;
+        firestoreCooldownUntil = millis() + FIRESTORE_TLS_COOLDOWN_MS;
+    } else if (lastWriteHttpCode == 400 && ++histBadCount >= HISTORY_BAD_REQUEST_LIMIT) {
+        Serial.printf("[HIST] Record %u rejected with HTTP 400 x%u - dropped\n",
+                      (unsigned)w, (unsigned)histBadCount);
+        histQueueRemove(consumed);
+        if (histQueued > 0) histQueued--;
+        histDropped++;
+        histBadCount = 0;
+    } else if (isPermanentHttpError(lastWriteHttpCode)) {
+        histCooldownUntil = millis() + 30000UL;   // own back-off; real-time path unaffected
+    } else {
+        noteUplinkFailure();
+        histCooldownUntil = millis() + HISTORY_FLUSH_RETRY_MS;
+    }
 }
 
 // -------------------------------------------------------------------------
