@@ -97,7 +97,7 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 #define DISPLAY_UPDATE_MS   1000UL
 #define SENSOR_TIMEOUT_MS   30000UL
-#define WIFI_RETRY_MS       10000UL
+#define WIFI_RETRY_MS       15000UL
 #define FLUSH_RETRY_MS      4000UL
 #define NTP_RESYNC_MS       (6UL * 3600UL * 1000UL)
 #define NTP_RETRY_MS        10000UL
@@ -107,9 +107,9 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define MIN_VALID_EPOCH     100000UL
 
 #define ETH_POLL_MS         100UL
-#define DHCP_TIMEOUT_MS     1500UL
-#define DHCP_RESPONSE_MS    500UL
-#define DHCP_RETRY_MS       10000UL
+#define DHCP_TIMEOUT_MS     5000UL   // Ethernet.begin() may block while DHCP retries
+#define DHCP_RESPONSE_MS    1500UL  // Give the DHCP server more time to answer
+#define DHCP_RETRY_MS       15000UL
 #define ETH_FAIL_LIMIT      3
 #define ETH_PENALTY_MS      60000UL
 #define FIRESTORE_TASK_TIMEOUT_MS 60000UL
@@ -137,6 +137,16 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define HISTORY_RAM_SLOTS           12
 #define HISTORY_LINE_MAX            96
 
+// ---- Remote pump config: Firestore thresholds/<device> -> LoRa -> pump node ----
+#define CONFIG_COLLECTION        "thresholds"
+#define CONFIG_POLL_MS           30000UL
+#define CONFIG_DURATION_UNIT_S   1UL      // 1 = "duration" is seconds, 60 = minutes
+#define CONFIG_MAX_DURATION_S    900UL    // keep equal to CFG_MAX_RUN_S on the pump node
+#define CFG_MAGIC                0xC7
+#define CFG_TX_DELAY_MS          300UL    // let the pump node switch TX -> RX
+#define CFG_MAX_TRIES            5
+#define CFG_BACKOFF_MS           600000UL
+
 // =============================== PACKET ===============================
 typedef struct __attribute__((packed)) {
     uint8_t  sensor1_moisture;
@@ -151,6 +161,16 @@ typedef struct __attribute__((packed)) {
 
 static_assert(sizeof(LoRaPayload) == 11,
               "LoRaPayload must be 11 bytes; check PUMP_NODE_TEST.ino");
+
+// Gateway -> pump node configuration (6 bytes, different length from the uplink).
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;          // CFG_MAGIC
+    uint8_t  rev;            // 1..15
+    uint8_t  thresholdPct;   // 0..100
+    uint16_t durationS;      // run time per pump, seconds
+    uint8_t  crc;
+} ConfigPacket;
+static_assert(sizeof(ConfigPacket) == 6, "ConfigPacket must match PUMP_NODE");
 
 // =============================== UPLINK CLIENT ===============================
 // These objects are defined below the client wrapper. Forward declarations
@@ -400,6 +420,28 @@ void serviceHistoryWindow();
 void historyAddSample(const LoRaPayload &p);
 void tryFlushHistory();
 
+void loadConfigState();
+void tryPollConfig();
+void configOnUplink(uint8_t pumpFlags);
+void sendConfigPacket();
+
+// ---- remote config state ----
+static bool     cfgKnown = false, cfgAcked = false, cfgSendDue = false;
+static uint8_t  cfgThreshold = 0, cfgRev = 0, cfgTries = 0;
+static uint16_t cfgDurationS = 0;
+static uint32_t cfgLastTx = 0, lastCfgPoll = 0;
+
+static void femTx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, HIGH); }
+static void femRx() { digitalWrite(FEM_EN, LOW);  digitalWrite(FEM_PA, LOW);  }
+
+// Takes a raw pointer on purpose: the Arduino builder auto-generates prototypes for
+// static functions and places them ABOVE the ConfigPacket typedef.
+static uint8_t cfgChecksum(const uint8_t *b) {
+    uint8_t x = 0xA5;
+    for (size_t i = 0; i < 5; i++) x ^= b[i];   // all bytes before crc (6 - 1)
+    return x;
+}
+
 // =============================== SETUP ===============================
 void setup() {
     Serial.begin(SERIAL_BAUD);
@@ -412,6 +454,7 @@ void setup() {
     logKeySanity();
 
     prefs.begin("gwstate", false);
+    loadConfigState();
 
     setupSharedBus();
     setupSd();
@@ -446,7 +489,9 @@ void setup() {
 
     WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
+    WiFi.persistent(false);       // Do not write credentials to flash repeatedly
+    WiFi.setSleep(false);         // Helps stability on some APs; uses more power
+    WiFi.setAutoReconnect(true);  // Let the ESP32 driver reconnect between our checks
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     lastWifiAttempt = millis();
 
@@ -491,6 +536,7 @@ void loop() {
     serviceFirestoreTransportReset();
     tryFlushLive();
     tryFlushHistory();
+    tryPollConfig();
     serviceFirestoreVerifyRequest();
     logAuthWait();
 
@@ -703,24 +749,34 @@ void serviceEthernet() {
     if (!ethLeased) {
         if ((int32_t)(millis() - ethNextDhcpAt) < 0) return;
 
-        Serial.println("[ETH] Requesting DHCP lease...");
+        Serial.printf("[ETH] Requesting DHCP lease (timeout=%lu ms)...\n",
+                      (unsigned long)DHCP_TIMEOUT_MS);
+        // Ethernet.begin() blocks while the Arduino Ethernet library attempts
+        // DHCP. The previous 1500/500 ms limits were too aggressive for some
+        // routers and could cause repeated false DHCP failures.
         bool got =
             (Ethernet.begin(ethMac, DHCP_TIMEOUT_MS, DHCP_RESPONSE_MS) == 1);
 
         IPAddress none(0, 0, 0, 0);
+        IPAddress ip = Ethernet.localIP();
+        IPAddress dns = Ethernet.dnsServerIP();
 
-        if (got &&
-            Ethernet.localIP() != none &&
-            Ethernet.dnsServerIP() != none) {
+        if (got && ip != none && dns != none) {
             ethLeased = true;
             Serial.printf("[ETH] Lease OK: IP=%s DNS=%s\n",
-                          Ethernet.localIP().toString().c_str(),
-                          Ethernet.dnsServerIP().toString().c_str());
+                          ip.toString().c_str(), dns.toString().c_str());
         } else {
+            ethLeased = false;
             ethNextDhcpAt = millis() + DHCP_RETRY_MS;
-            Serial.println(got ?
-                "[ETH] Lease has no DNS - not usable" :
-                "[ETH] DHCP failed - will retry");
+            if (got && ip != none && dns == none) {
+                Serial.printf("[ETH] DHCP gave IP=%s but no DNS; Ethernet remains unavailable for hostname TLS\n",
+                              ip.toString().c_str());
+            } else {
+                Serial.printf("[ETH] DHCP failed (begin=%s, IP=%s); retry in %lu ms\n",
+                              got ? "success" : "failed",
+                              ip.toString().c_str(),
+                              (unsigned long)DHCP_RETRY_MS);
+            }
         }
         return;
     }
@@ -734,10 +790,28 @@ void serviceEthernet() {
     }
 }
 
+const char *wifiReasonText(int reason) {
+    switch (reason) {
+        case 15:  return "4-way handshake timeout (often wrong password/security mismatch)";
+        case 36:  return "station leaving (can be caused by a local disconnect call)";
+        case 200: return "beacon timeout / lost AP signal";
+        case 201: return "AP not found (SSID unavailable, weak signal, or band mismatch)";
+        case 202: return "authentication failed";
+        case 203: return "association failed";
+        case 204: return "Wi-Fi handshake timeout (check password/security/signal)";
+        case 205: return "connection failed";
+        case 210: return "AP found but security is incompatible";
+        case 211: return "AP security/authentication mode mismatch";
+        case 212: return "AP rejected due to RSSI threshold / weak signal";
+        default:  return "see ESP-IDF Wi-Fi disconnect reason codes";
+    }
+}
+
 void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
     (void)event;
-    Serial.printf("[WiFi] Disconnected, reason=%d\n",
-                  (int)info.wifi_sta_disconnected.reason);
+    int reason = (int)info.wifi_sta_disconnected.reason;
+    Serial.printf("[WiFi] Disconnected, reason=%d (%s)\n",
+                  reason, wifiReasonText(reason));
 }
 
 void serviceWifi() {
@@ -759,8 +833,10 @@ void serviceWifi() {
         lastWifiAttempt = millis();
         Serial.printf("[WiFi] Retrying connection (status=%d)...\n",
                       (int)WiFi.status());
-        WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        // Do not call WiFi.disconnect() here: it deliberately tears down the
+        // station and commonly produces reason=36 (STA_LEAVING). Reconnect
+        // using the credentials already supplied to WiFi.begin() in setup().
+        WiFi.reconnect();
     }
 }
 
@@ -1102,6 +1178,7 @@ void serviceLora() {
             handlePacket(payload,
                          radio.getRSSI(),
                          radio.getSNR());
+            if (cfgSendDue) sendConfigPacket();
         } else {
             Serial.printf("[LoRa] readData failed (%d)\n", state);
         }
@@ -1168,6 +1245,8 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     live.pf = p.pump_flags;
     strlcpy(live.ts, isoTimestampNow().c_str(), sizeof(live.ts));
     live.pending = true;
+
+    configOnUplink(p.pump_flags);
 }
 
 // =============================== FIRESTORE ===============================
@@ -1242,8 +1321,8 @@ void serviceFirestoreTransportReset() {
 // this one request ourselves, so the bytes on the wire are exactly known.
 // Auth still comes from FirebaseClient (app.getToken()).
 // -------------------------------------------------------------------------
-static bool rawFirestorePatch(const String &docPath, const String &maskCsv,
-                              const String &body, String &out, int &httpCode) {
+static bool rawFirestoreRequest(const char *method, const String &url,
+                                const String &body, String &out, int &httpCode) {
     out = "";
     httpCode = 0;
 
@@ -1253,34 +1332,20 @@ static bool rawFirestorePatch(const String &docPath, const String &maskCsv,
         return false;
     }
 
-    String url = String("/v1/projects/") + FIREBASE_PROJECT_ID +
-                 "/databases/(default)/documents/" + docPath + "?";
-    bool first = true;
-    int start = 0;
-    while (start <= (int)maskCsv.length()) {
-        int c = maskCsv.indexOf(',', start);
-        String f = (c < 0) ? maskCsv.substring(start) : maskCsv.substring(start, c);
-        if (f.length()) {
-            if (!first) url += "&";
-            url += "updateMask.fieldPaths=" + f;
-            first = false;
-        }
-        if (c < 0) break;
-        start = c + 1;
-    }
-
 #if HTTP_TRACE
-    Serial.printf("[HTTP-TX] PATCH %s HTTP/1.1  (url=%u chars, body=%u bytes)\n",
-                  url.c_str(), (unsigned)url.length(), (unsigned)body.length());
+    Serial.printf("[HTTP-TX] %s %s HTTP/1.1  (url=%u chars, body=%u bytes)\n",
+                  method, url.c_str(), (unsigned)url.length(), (unsigned)body.length());
 #endif
 
     String req;
     req.reserve(url.length() + token.length() + body.length() + 200);
-    req  = "PATCH " + url + " HTTP/1.1\r\n";
+    req  = String(method) + " " + url + " HTTP/1.1\r\n";
     req += "Host: firestore.googleapis.com\r\n";
     req += "Authorization: Bearer " + token + "\r\n";
-    req += "Content-Type: application/json\r\n";
-    req += "Content-Length: " + String(body.length()) + "\r\n";
+    if (body.length()) {
+        req += "Content-Type: application/json\r\n";
+        req += "Content-Length: " + String(body.length()) + "\r\n";
+    }
     req += "Connection: close\r\n\r\n";
     req += body;
 
@@ -1346,6 +1411,26 @@ static bool rawFirestorePatch(const String &docPath, const String &maskCsv,
     }
     out = b;
     return true;
+}
+
+static bool rawFirestorePatch(const String &docPath, const String &maskCsv,
+                              const String &body, String &out, int &httpCode) {
+    String url = String("/v1/projects/") + FIREBASE_PROJECT_ID +
+                 "/databases/(default)/documents/" + docPath + "?";
+    bool first = true;
+    int start = 0;
+    while (start <= (int)maskCsv.length()) {
+        int c = maskCsv.indexOf(',', start);
+        String f = (c < 0) ? maskCsv.substring(start) : maskCsv.substring(start, c);
+        if (f.length()) {
+            if (!first) url += "&";
+            url += "updateMask.fieldPaths=" + f;
+            first = false;
+        }
+        if (c < 0) break;
+        start = c + 1;
+    }
+    return rawFirestoreRequest("PATCH", url, body, out, httpCode);
 }
 
 // HTTP status of the last failed write (0 = transport/library error).
@@ -2086,6 +2171,127 @@ void tryFlushHistory() {
         noteUplinkFailure();
         histCooldownUntil = millis() + HISTORY_FLUSH_RETRY_MS;
     }
+}
+
+// =============================== REMOTE CONFIG ===============================
+void loadConfigState() {
+    cfgRev       = prefs.getUChar("crev", 0);
+    cfgThreshold = prefs.getUChar("cthr", 0);
+    cfgDurationS = prefs.getUShort("cdur", 0);
+    cfgKnown     = (cfgRev != 0);
+    Serial.printf("[CFG] stored: known=%d rev=%u thr=%u%% dur=%us\n",
+                  cfgKnown, cfgRev, cfgThreshold, cfgDurationS);
+}
+
+static bool cfgReadNumber(JsonObject fields, const char *name, long &out) {
+    JsonObject f = fields[name].as<JsonObject>();
+    if (f.isNull()) return false;
+    if (!f["integerValue"].isNull()) { out = f["integerValue"].as<long>(); return true; }
+    if (!f["doubleValue"].isNull())  { out = lroundf(f["doubleValue"].as<float>()); return true; }
+    if (!f["stringValue"].isNull())  { out = atol(f["stringValue"].as<const char *>()); return true; }
+    return false;
+}
+
+void tryPollConfig() {
+    static bool polledOnce = false;
+    if (firestoreBusy) return;
+    if (!isOnline() || !firebaseStarted || !app.ready()) return;
+    if (firestoreCooldownUntil != 0 &&
+        (int32_t)(firestoreCooldownUntil - millis()) > 0) return;
+    if (polledOnce && millis() - lastCfgPoll < CONFIG_POLL_MS) return;
+    polledOnce = true;
+    lastCfgPoll = millis();
+
+    const String url = String("/v1/projects/") + FIREBASE_PROJECT_ID +
+                       "/databases/(default)/documents/" + CONFIG_COLLECTION +
+                       "/" + GATEWAY_DEVICE_ID;
+
+    resetFirestoreTransport();
+    firestoreBusy = true;
+    String resp;
+    int code = 0;
+    const bool ok = rawFirestoreRequest("GET", url, "", resp, code);
+    firestoreBusy = false;
+    firestoreTransportResetPending = true;
+    firestoreCooldownUntil = millis() + FIRESTORE_TLS_COOLDOWN_MS;
+
+    if (!ok || code != 200) {
+        Serial.printf("[CFG] poll failed http=%d%s\n", code,
+                      code == 404 ? " (document does not exist)" : "");
+        if (code == 0) noteUplinkFailure();
+        return;
+    }
+
+    JsonDocument json;
+    if (deserializeJson(json, resp)) { Serial.println("[CFG] bad JSON"); return; }
+    JsonObject fields = json["fields"].as<JsonObject>();
+    long thr, dur;
+    if (fields.isNull() ||
+        !cfgReadNumber(fields, "thresholdPercentage", thr) ||
+        !cfgReadNumber(fields, "duration", dur)) {
+        Serial.println("[CFG] thresholdPercentage/duration missing in document");
+        return;
+    }
+
+    thr = constrain(thr, 0L, 100L);
+    long durS = constrain(dur * (long)CONFIG_DURATION_UNIT_S, 1L, (long)CONFIG_MAX_DURATION_S);
+
+    if (cfgKnown && thr == cfgThreshold && durS == (long)cfgDurationS) return;
+
+    cfgThreshold = (uint8_t)thr;
+    cfgDurationS = (uint16_t)durS;
+    cfgRev   = (cfgRev % 15) + 1;           // 1..15, 0 = "never configured"
+    cfgKnown = true;
+    cfgAcked = false;
+    cfgTries = 0;
+    cfgLastTx = 0;
+    prefs.putUChar("crev", cfgRev);
+    prefs.putUChar("cthr", cfgThreshold);
+    prefs.putUShort("cdur", cfgDurationS);
+    Serial.printf("[CFG] new config rev=%u thr=%u%% dur=%us - will send on next uplink\n",
+                  cfgRev, cfgThreshold, cfgDurationS);
+}
+
+// Called for every pump-node uplink: bits 3-6 of pump_flags = revision it applied.
+void configOnUplink(uint8_t pf) {
+    if (!cfgKnown) return;
+    const uint8_t reported = (pf >> 3) & 0x0F;
+    if (reported == cfgRev) {
+        if (!cfgAcked) Serial.printf("[CFG] pump node confirmed rev %u\n", cfgRev);
+        cfgAcked = true;
+        cfgSendDue = false;
+        return;
+    }
+    if (cfgAcked) cfgTries = 0;             // node lost its config (reflash etc.)
+    cfgAcked = false;
+    cfgSendDue = true;
+}
+
+void sendConfigPacket() {
+    cfgSendDue = false;
+    if (cfgTries >= CFG_MAX_TRIES) {
+        if (millis() - cfgLastTx < CFG_BACKOFF_MS) return;
+        cfgTries = 0;
+    }
+
+    ConfigPacket c;
+    c.magic = CFG_MAGIC;
+    c.rev = cfgRev;
+    c.thresholdPct = cfgThreshold;
+    c.durationS = cfgDurationS;
+    c.crc = cfgChecksum((const uint8_t *)&c);
+
+    delay(CFG_TX_DELAY_MS);
+    femTx();
+    int st = radio.transmit((uint8_t *)&c, sizeof(c));
+    femRx();
+    loraFlag = false;                        // TX-done also raised DIO1
+    cfgTries++;
+    cfgLastTx = millis();
+
+    Serial.printf("[CFG] TX rev=%u thr=%u%% dur=%us try=%u -> %s (%d)\n",
+                  c.rev, c.thresholdPct, c.durationS, cfgTries,
+                  st == RADIOLIB_ERR_NONE ? "OK" : "FAILED", st);
 }
 
 // -------------------------------------------------------------------------
