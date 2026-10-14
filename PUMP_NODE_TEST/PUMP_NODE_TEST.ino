@@ -1,7 +1,7 @@
 /**
  * @file    Heltec_V4_PumpNode.ino
  * @brief   ESP-NOW -> LoRa node with 3-pump irrigation control (4-ch relay)
- *          and DHT humidity, for Heltec WiFi LoRa 32 V4
+ *          and remote DHT humidity via ESP8266 SoftAP/UDP, for Heltec WiFi LoRa 32 V4
  * @version 3.0.0
  *
  * Receives SensorData packets over ESP-NOW from ESP32-C3 sensor nodes,
@@ -19,11 +19,10 @@
  * WIRING (change the pins in the PIN MAP below if yours differ)
  *   Relay IN1 -> GPIO4 (pump 1)   Relay IN2 -> GPIO5 (pump 2)
  *   Relay IN3 -> GPIO6 (pump 3)   Relay IN4 -> not connected (spare)
- *   DHT DATA  -> GPIO7            DHT VCC -> 3V3, GND -> GND
+ *   DHT sensor -> ESP8266 NodeMCU D5 (GPIO14), not the Heltec.
  *
  * FQBN:   Heltec-esp32:esp32:heltec_wifi_lora_32_V4
- * Libs:   RadioLib 7.x, U8g2, "DHT sensor library" (Adafruit) and its
- *         dependency "Adafruit Unified Sensor"
+ * Libs:   RadioLib 7.x, U8g2
  *
  * At boot the node prints its own MAC. Paste that MAC into the
  * sensor node's receiverMac[] array.
@@ -36,17 +35,30 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <DHT.h>
+#include <WiFiUdp.h>
 #include <Preferences.h>
 
 // =========================================================================
 //  CONFIGURATION
 // =========================================================================
-#define FW_VERSION          "3.0.0"
+#define FW_VERSION          "3.1.0"
 #define SERIAL_BAUD         115200
 
-// ESP-NOW channel (must match sensor node)
+// Wi-Fi/ESP-NOW shared radio channel. ESP8266 SoftAP and all ESP-NOW nodes
+// must use this same 2.4 GHz channel.
 #define ESP_NOW_CHANNEL     1
+
+// ESP8266 DHT gateway network (must match ESP8266_DHT_GATEWAY.ino)
+#define SENSOR_AP_SSID      "IRR-DHT-GATEWAY"
+#define SENSOR_AP_PASSWORD  "ChangeThis8266!"   // 8+ characters; change on both sketches
+#define SENSOR_AP_CHANNEL   ESP_NOW_CHANNEL
+#define SENSOR_AP_IP        IPAddress(192, 168, 4, 1)
+#define HELTEC_STATIC_IP    IPAddress(192, 168, 4, 2)
+#define SENSOR_NETMASK      IPAddress(255, 255, 255, 0)
+#define DHT_UDP_PORT        4210
+#define DHT_LINK_TIMEOUT_MS 15000UL
+#define WIFI_RETRY_MS       5000UL
+#define WIFI_CONNECT_WAIT_MS 10000UL
 
 // LoRa parameters (must match receiver node)
 #define LORA_FREQ_MHZ       868.0
@@ -91,7 +103,6 @@
 #define RELAY1_PIN          4
 #define RELAY2_PIN          5
 #define RELAY3_PIN          6
-#define DHT_PIN             7
 
 // Most 4-ch relay boards are ACTIVE-LOW (IN pulled LOW = relay ON).
 // Set to 0 if yours switches on a HIGH signal.
@@ -104,11 +115,11 @@
   #define RELAY_OFF         LOW
 #endif
 
-// ---- DHT -------------------------------------------------------------------
-#define DHT_TYPE            DHT22       // DHT11 or DHT22 (AM2302)
-#define DHT_READ_MS         2500UL      // DHT22 needs >= 2 s between reads
-#define DHT_TIMEOUT_MS      30000UL     // no good read for this long -> invalid
+// ---- Remote DHT gateway -----------------------------------------------------
 #define INVALID_HUMIDITY    0xFF
+#define DHT_PACKET_MAGIC    0xD7
+#define DHT_PACKET_VERSION  1
+#define DHT_FLAG_VALID      0x01
 
 // ---- Irrigation tuning -----------------------------------------------------
 // Pump N is controlled by moisture sensor N.
@@ -147,6 +158,19 @@ typedef struct {
 
 static_assert(sizeof(SensorData) == 16,
               "SensorData must be 16 bytes; check sensor sketch.");
+
+// Versioned fixed-width UDP packet from ESP8266. Measurements are scaled by
+// 100 to avoid floating-point layout/ABI differences between ESP8266 and ESP32.
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;
+    uint8_t  version;
+    uint16_t sequence;
+    uint32_t senderUptimeMs;
+    int16_t  humidityCentiPct;  // 0..10000
+    int16_t  temperatureCentiC; // -4000..8000
+    uint8_t  flags;             // bit 0: both measurements valid
+} DhtUdpPacket;
+static_assert(sizeof(DhtUdpPacket) == 13, "DHT UDP packet size mismatch");
 
 // LoRa payload — MUST match the Firestore gateway. Packed = 11 bytes.
 typedef struct __attribute__((packed)) {
@@ -197,10 +221,18 @@ struct PumpState {
 };
 PumpState pumps[PUMP_COUNT];
 
-DHT      dht(DHT_PIN, DHT_TYPE);
-uint8_t  humidityPct   = INVALID_HUMIDITY;
-uint32_t lastDhtRead   = 0;
-uint32_t lastDhtGood   = 0;
+WiFiUDP dhtUdp;
+uint8_t  humidityPct = INVALID_HUMIDITY;
+int16_t  temperatureCentiC = INT16_MIN;
+uint32_t lastDhtPacketAt = 0;
+uint16_t lastDhtSequence = 0;
+bool     haveDhtSequence = false;
+bool     dhtLinkValid = false;
+uint32_t dhtPacketsAccepted = 0;
+uint32_t dhtPacketsRejected = 0;
+uint32_t lastWiFiAttempt = 0;
+uint32_t wifiAttemptStarted = 0;
+bool     wifiConnectPending = false;
 
 unsigned long lastLoRaSend      = 0;
 unsigned long lastDisplayUpdate = 0;
@@ -229,7 +261,11 @@ static uint8_t cfgChecksum(const uint8_t *b) {
 // =========================================================================
 void setupPins();
 void setupPumps();
-void setupDht();
+void setupSensorGatewayWiFi();
+void serviceSensorGatewayWiFi();
+void serviceDhtUdp();
+bool validateDhtPacket(const DhtUdpPacket &packet);
+void serviceRemoteDhtTimeout();
 void setupDisplay();
 void setupLoRa();
 void setupESPNow();
@@ -239,7 +275,6 @@ void updateDisplay();
 void sendLoRaPacket();
 void setPump(int idx, bool on);
 void servicePumps();
-void serviceDht();
 uint8_t pumpFlags();
 uint8_t rawToMoisturePercent(uint16_t raw);
 void handleError(const char *msg);
@@ -259,10 +294,10 @@ void setup() {
 
     setupPins();
     loadConfig();
-    setupDht();
     setupDisplay();
     setupLoRa();
     setupESPNow();
+    setupSensorGatewayWiFi();
     radio.startReceive();
 
     for (int i = 1; i <= SENSOR_COUNT; i++) {
@@ -299,7 +334,9 @@ void loop() {
     // LoRa transmit so a run end is never delayed by more than one TX.
     serviceLoraRx();
     servicePumps();
-    serviceDht();
+    serviceSensorGatewayWiFi();
+    serviceDhtUdp();
+    serviceRemoteDhtTimeout();
 
     // Heartbeat so humidity / pump state reach the cloud even if no soil
     // sensor packet arrives.
@@ -318,7 +355,8 @@ void loop() {
         lastDisplayUpdate = now;
     }
 
-    delay(10);
+    // Yield briefly to the Wi-Fi stack; all application scheduling remains millis()-based.
+    delay(1);
 }
 
 // =========================================================================
@@ -342,12 +380,6 @@ void setupPumps() {
     }
 }
 
-void setupDht() {
-    dht.begin();
-    lastDhtRead = millis();       // first read after DHT_READ_MS (sensor warm-up)
-    lastDhtGood = millis();
-    Serial.printf("[DHT] Humidity sensor on GPIO%d\n", DHT_PIN);
-}
 
 void setupDisplay() {
     Wire.begin(OLED_SDA, OLED_SCL);
@@ -417,9 +449,101 @@ void setupESPNow() {
 }
 
 // =========================================================================
+//  ESP8266 DHT GATEWAY WIFI + UDP
+// =========================================================================
+void setupSensorGatewayWiFi() {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.config(HELTEC_STATIC_IP, SENSOR_AP_IP, SENSOR_NETMASK);
+    WiFi.begin(SENSOR_AP_SSID, SENSOR_AP_PASSWORD);
+    lastWiFiAttempt = millis();
+    wifiAttemptStarted = lastWiFiAttempt;
+    wifiConnectPending = true;
+    dhtUdp.begin(DHT_UDP_PORT);
+    Serial.printf("[DHT-GW] Connecting to AP '%s' on channel %d; UDP port %u\n",
+                  SENSOR_AP_SSID, SENSOR_AP_CHANNEL, DHT_UDP_PORT);
+}
+
+void serviceSensorGatewayWiFi() {
+    uint32_t now = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+        if (wifiConnectPending) {
+            wifiConnectPending = false;
+            Serial.printf("[DHT-GW] Connected, IP=%s, channel=%d\n",
+                          WiFi.localIP().toString().c_str(), WiFi.channel());
+        }
+        return;
+    }
+
+    if (!wifiConnectPending && (now - lastWiFiAttempt >= WIFI_RETRY_MS)) {
+        // Reissue association only while disconnected; never wait for it here.
+        WiFi.disconnect(false, false);
+        WiFi.begin(SENSOR_AP_SSID, SENSOR_AP_PASSWORD);
+        lastWiFiAttempt = now;
+        wifiAttemptStarted = now;
+        wifiConnectPending = true;
+        Serial.println("[DHT-GW] Wi-Fi reconnect attempt started");
+    } else if (wifiConnectPending && now - wifiAttemptStarted >= WIFI_CONNECT_WAIT_MS) {
+        // Let the next retry interval trigger a fresh attempt; do not reboot.
+        wifiConnectPending = false;
+        Serial.println("[DHT-GW] Association timeout; will retry");
+    }
+}
+
+bool validateDhtPacket(const DhtUdpPacket &packet) {
+    if (packet.magic != DHT_PACKET_MAGIC || packet.version != DHT_PACKET_VERSION) return false;
+    if ((packet.flags & DHT_FLAG_VALID) == 0) return false;
+    if (packet.humidityCentiPct < 0 || packet.humidityCentiPct > 10000) return false;
+    if (packet.temperatureCentiC < -4000 || packet.temperatureCentiC > 8000) return false;
+    if (haveDhtSequence && (int16_t)(packet.sequence - lastDhtSequence) <= 0) return false;
+    return true;
+}
+
+void serviceDhtUdp() {
+    int packetSize;
+    while ((packetSize = dhtUdp.parsePacket()) > 0) {
+        if (packetSize != (int)sizeof(DhtUdpPacket)) {
+            while (dhtUdp.available()) dhtUdp.read();
+            dhtPacketsRejected++;
+            continue;
+        }
+
+        DhtUdpPacket packet;
+        int received = dhtUdp.read((uint8_t *)&packet, sizeof(packet));
+        while (dhtUdp.available()) dhtUdp.read();
+        if (received != (int)sizeof(packet) || !validateDhtPacket(packet)) {
+            dhtPacketsRejected++;
+            continue;
+        }
+
+        humidityPct = (uint8_t)constrain((int)((packet.humidityCentiPct + 50) / 100), 0, 100);
+        temperatureCentiC = packet.temperatureCentiC;
+        lastDhtSequence = packet.sequence;
+        haveDhtSequence = true;
+        lastDhtPacketAt = millis();
+        dhtLinkValid = true;
+        dhtPacketsAccepted++;
+    }
+}
+
+void serviceRemoteDhtTimeout() {
+    if (dhtLinkValid && millis() - lastDhtPacketAt > DHT_LINK_TIMEOUT_MS) {
+        dhtLinkValid = false;
+        humidityPct = INVALID_HUMIDITY;
+        temperatureCentiC = INT16_MIN;
+        haveDhtSequence = false; // allow sender sequence to restart after ESP8266 reboot
+        Serial.printf("[DHT-GW] Remote DHT stale; accepted=%lu rejected=%lu\n",
+                      (unsigned long)dhtPacketsAccepted,
+                      (unsigned long)dhtPacketsRejected);
+        loraSendPending = true;
+    }
+}
+
+// =========================================================================
 //  ESP-NOW RX
 // =========================================================================
 void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+    (void)info;
     espNowRxCount++;
 
     if (len != (int)sizeof(SensorData)) {
@@ -436,12 +560,6 @@ void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
         espNowRxDropped++;
         Serial.printf("[ESP-NOW] Bad sensor_id %d\n", received.sensor_id);
         return;
-    }
-
-    if (info && info->src_addr) {
-        Serial.printf("[ESP-NOW] RX from %02X:%02X:%02X:%02X:%02X:%02X\n",
-                      info->src_addr[0], info->src_addr[1], info->src_addr[2],
-                      info->src_addr[3], info->src_addr[4], info->src_addr[5]);
     }
 
     updateSensorData(&received);
@@ -566,24 +684,6 @@ uint8_t pumpFlags() {
     }
     f |= (cfgRev & 0x0F) << 3;            // bits 3-6: applied config revision
     return f;
-}
-
-// =========================================================================
-//  DHT HUMIDITY
-// =========================================================================
-void serviceDht() {
-    uint32_t now = millis();
-    if (now - lastDhtRead < DHT_READ_MS) return;
-    lastDhtRead = now;
-
-    float h = dht.readHumidity();
-    if (!isnan(h)) {
-        humidityPct = (uint8_t)constrain((int)lroundf(h), 0, 100);
-        lastDhtGood = now;
-    } else {
-        Serial.println("[DHT] read failed");
-        if (now - lastDhtGood > DHT_TIMEOUT_MS) humidityPct = INVALID_HUMIDITY;
-    }
 }
 
 // =========================================================================

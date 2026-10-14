@@ -425,6 +425,11 @@ void tryPollConfig();
 void configOnUplink(uint8_t pumpFlags);
 void sendConfigPacket();
 
+// ---- BLE (ble_gateway.h) ----
+void bleBegin();
+void bleService();
+void bleOnPacket(const LoRaPayload &p, float rssi, float snr);
+
 // ---- remote config state ----
 static bool     cfgKnown = false, cfgAcked = false, cfgSendDue = false;
 static uint8_t  cfgThreshold = 0, cfgRev = 0, cfgTries = 0;
@@ -495,6 +500,8 @@ void setup() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     lastWifiAttempt = millis();
 
+    bleBegin();   // BLE is additive: a failure here only disables BLE
+
     if (ethHwOk) {
         int st = (int)Ethernet.linkStatus();
         Serial.printf("[ETH] Initial PHY status: %s\n",
@@ -537,6 +544,7 @@ void loop() {
     tryFlushLive();
     tryFlushHistory();
     tryPollConfig();
+    bleService();
     serviceFirestoreVerifyRequest();
     logAuthWait();
 
@@ -1209,6 +1217,7 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     const uint8_t s3 = normalizeMoisture(p.sensor3_moisture);
 
     historyAddSample(p);   // raw packet: validity judged before normalization
+    bleOnPacket(p, rssi, snr);   // BLE snapshot (raw values, no normalization)
 
     lastPacket.moisture[1] = s1;
     lastPacket.moisture[2] = s2;
@@ -2173,6 +2182,9 @@ void tryFlushHistory() {
     }
 }
 
+// =============================== BLE ===============================
+#include "ble_gateway.h"
+
 // =============================== REMOTE CONFIG ===============================
 void loadConfigState() {
     cfgRev       = prefs.getUChar("crev", 0);
@@ -2194,6 +2206,7 @@ static bool cfgReadNumber(JsonObject fields, const char *name, long &out) {
 
 void tryPollConfig() {
     static bool polledOnce = false;
+    if (cfgWritebackPending) return;   // BLE-set values must reach Firestore before we poll it
     if (firestoreBusy) return;
     if (!isOnline() || !firebaseStarted || !app.ready()) return;
     if (firestoreCooldownUntil != 0 &&
