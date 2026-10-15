@@ -5,7 +5,7 @@
 
 // ------------------- CONFIGURATION -------------------
 #define MOISTURE_PIN     0
-#define SENSOR_ID        3          // unique ID for this sensor node
+#define SENSOR_ID        1          // unique ID for this sensor node
 #define WAKEUP_INTERVAL  20         // seconds (1 minute)
 
 // Blue LED (built‑in on many ESP32 boards, adjust pin for your board)
@@ -14,7 +14,7 @@
 #define LED_OFF          LOW
 
 // Receiver MAC address (your Heltec LoRa32)
-uint8_t receiverMac[] = {0x10, 0xBD, 0xA3, 0x5B, 0x02, 0x30};   // CHANGE THIS!
+uint8_t receiverMac[] = {0x40, 0xF5, 0x20, 0x3F, 0x6F, 0x4C};   // CHANGE THIS!
 // -----------------------------------------------------
 
 // Data structure sent over ESP‑NOW
