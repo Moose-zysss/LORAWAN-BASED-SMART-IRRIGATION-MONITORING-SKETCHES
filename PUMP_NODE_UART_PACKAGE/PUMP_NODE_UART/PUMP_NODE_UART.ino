@@ -36,7 +36,7 @@
 // =========================================================================
 //  CONFIGURATION
 // =========================================================================
-#define FW_VERSION          "3.2.0"
+#define FW_VERSION          "2.4"
 #define SERIAL_BAUD         115200
 
 // LoRa parameters (must match receiver node)
@@ -628,9 +628,9 @@ void updateDisplay() {
     display.setFont(u8g2_font_6x10_tf);
 
     char hbuf[16];
-    display.drawStr(0, 10, "Pump v" FW_VERSION);
-    if (humidityPct != INVALID_HUMIDITY) snprintf(hbuf, sizeof(hbuf), "H:%u%%", humidityPct);
-    else                                 snprintf(hbuf, sizeof(hbuf), "H:--%%");
+    display.drawStr(0, 10, "Irrigauge v" FW_VERSION);
+    if (humidityPct != INVALID_HUMIDITY) snprintf(hbuf, sizeof(hbuf), " H:%u%%", humidityPct);
+    else                                 snprintf(hbuf, sizeof(hbuf), " H:--%%");
     display.drawStr(84, 10, hbuf);
     display.drawHLine(0, 12, 128);
 

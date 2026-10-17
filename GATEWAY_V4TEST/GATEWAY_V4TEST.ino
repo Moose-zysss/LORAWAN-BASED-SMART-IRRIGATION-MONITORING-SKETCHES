@@ -2,7 +2,7 @@
  * @file    Heltec_Firestore_Gateway.ino
  * @brief   LoRa -> Cloud Firestore bridge for Heltec WiFi LoRa 32 V4.3
  *          W5500 Ethernet (preferred), Wi-Fi fallback, MicroSD offline queue.
- * @version 1.3.5-COMPILE-FIXED
+ * @version 2.4
  *
  * IMPORTANT:
  * - Put secret.h beside this .ino before compiling.
@@ -49,7 +49,7 @@
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 // =============================== CONFIG ===============================
-#define FW_VERSION          "1.7.0-HISTORY-ONLY"
+#define FW_VERSION          "2.4"
 
 // 1 = print the first bytes of every HTTPS request (Authorization redacted).
 // Set to 0 once Firestore writes are confirmed working.
@@ -96,6 +96,11 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define INVALID_HUMIDITY    0xFF
 
 #define DISPLAY_UPDATE_MS   1000UL
+// Display-only rough distance estimate from received LoRa RSSI.
+// Calibrate RSSI_AT_1M_DBM at your installation for better estimates.
+// This estimate is not written to Firestore and is not true radio ranging.
+#define DISTANCE_RSSI_AT_1M_DBM  (-45.0f)
+#define DISTANCE_PATH_LOSS_N     (2.7f)
 #define SENSOR_TIMEOUT_MS   30000UL
 #define WIFI_RETRY_MS       15000UL
 #define FLUSH_RETRY_MS      4000UL
@@ -404,6 +409,11 @@ void startFirebaseIfReady();
 void serviceLora();
 void handlePacket(const LoRaPayload &p, float rssi, float snr);
 
+// BLE forward declarations: implementation is included later, before REMOTE CONFIG.
+void bleBegin();
+void bleService();
+void bleOnPacket(const LoRaPayload &p, float rssi, float snr);
+
 void noteUplinkFailure();
 void tryFlushLive();
 void authDebugCallback(AsyncResult &aResult);
@@ -413,6 +423,7 @@ void serviceFirestoreVerifyRequest();
 void resetFirestoreTransport();
 void serviceFirestoreTransportReset();
 void updateDisplay();
+float estimateNodeDistanceMeters(float rssiDbm);
 void handleError(const char *msg);
 
 void historyBegin();
@@ -424,11 +435,6 @@ void loadConfigState();
 void tryPollConfig();
 void configOnUplink(uint8_t pumpFlags);
 void sendConfigPacket();
-
-// ---- BLE (ble_gateway.h) ----
-void bleBegin();
-void bleService();
-void bleOnPacket(const LoRaPayload &p, float rssi, float snr);
 
 // ---- remote config state ----
 static bool     cfgKnown = false, cfgAcked = false, cfgSendDue = false;
@@ -500,8 +506,6 @@ void setup() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     lastWifiAttempt = millis();
 
-    bleBegin();   // BLE is additive: a failure here only disables BLE
-
     if (ethHwOk) {
         int st = (int)Ethernet.linkStatus();
         Serial.printf("[ETH] Initial PHY status: %s\n",
@@ -510,6 +514,10 @@ void setup() {
     }
 
     updateDisplay();
+
+    // Local BLE GATT interface; failure is non-fatal to LoRa/cloud gateway.
+    bleBegin();
+
     Serial.println("[READY] Gateway initialized.");
 }
 
@@ -544,8 +552,8 @@ void loop() {
     tryFlushLive();
     tryFlushHistory();
     tryPollConfig();
-    bleService();
     serviceFirestoreVerifyRequest();
+    bleService();
     logAuthWait();
 
     if (lastPacket.valid &&
@@ -1217,7 +1225,6 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     const uint8_t s3 = normalizeMoisture(p.sensor3_moisture);
 
     historyAddSample(p);   // raw packet: validity judged before normalization
-    bleOnPacket(p, rssi, snr);   // BLE snapshot (raw values, no normalization)
 
     lastPacket.moisture[1] = s1;
     lastPacket.moisture[2] = s2;
@@ -1256,6 +1263,9 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     live.pending = true;
 
     configOnUplink(p.pump_flags);
+
+    // Share this same LoRa packet with BLE; no second radio path.
+    bleOnPacket(p, rssi, snr);
 }
 
 // =============================== FIRESTORE ===============================
@@ -2182,7 +2192,6 @@ void tryFlushHistory() {
     }
 }
 
-// =============================== BLE ===============================
 #include "ble_gateway.h"
 
 // =============================== REMOTE CONFIG ===============================
@@ -2206,7 +2215,6 @@ static bool cfgReadNumber(JsonObject fields, const char *name, long &out) {
 
 void tryPollConfig() {
     static bool polledOnce = false;
-    if (cfgWritebackPending) return;   // BLE-set values must reach Firestore before we poll it
     if (firestoreBusy) return;
     if (!isOnline() || !firebaseStarted || !app.ready()) return;
     if (firestoreCooldownUntil != 0 &&
@@ -2356,13 +2364,21 @@ void authDebugCallback(AsyncResult &aResult) {
 }
 
 // =============================== OLED ===============================
+// RSSI-based distance estimate for OLED display only.
+// Log-distance path-loss model: d = 10 ^ ((RSSI_at_1m - RSSI) / (10*n)).
+float estimateNodeDistanceMeters(float rssiDbm) {
+    const float exponent = (DISTANCE_RSSI_AT_1M_DBM - rssiDbm) /
+                           (10.0f * DISTANCE_PATH_LOSS_N);
+    return powf(10.0f, exponent);
+}
+
 void updateDisplay() {
     display.clearBuffer();
     display.setFont(u8g2_font_6x10_tf);
 
     display.drawStr(
         0, 9,
-        "Firestore GW v" FW_VERSION);
+        "Irrigauge v" FW_VERSION);
 
     display.drawHLine(0, 11, 128);
 
@@ -2412,12 +2428,16 @@ void updateDisplay() {
 
     char statusBuf[32];
 
-    snprintf(
-        statusBuf,
-        sizeof(statusBuf),
-        "Link:%-4s FB:%s",
-        linkName,
-        fbOk ? "OK" : "--");
+    if (lastPacket.valid) {
+        float distanceM = estimateNodeDistanceMeters(lastPacket.rssi);
+        snprintf(statusBuf, sizeof(statusBuf),
+                 "D:%.1fm %-4s FB:%s",
+                 distanceM, linkName, fbOk ? "OK" : "--");
+    } else {
+        snprintf(statusBuf, sizeof(statusBuf),
+                 "D:--  %-4s FB:%s",
+                 linkName, fbOk ? "OK" : "--");
+    }
 
     display.drawStr(0, y, statusBuf);
 
