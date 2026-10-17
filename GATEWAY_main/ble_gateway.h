@@ -2,7 +2,7 @@
  * @file    ble_gateway.h
  * @brief   Local BLE (GATT) interface for the Irrigauge gateway.
  *
- * Header-only module, #included by GATEWAY_V4TEST.ino immediately BEFORE the
+ * Header-only module, #included by GATEWAY_main.ino immediately BEFORE the
  * "REMOTE CONFIG" section. It must stay there: it uses statics that are
  * defined earlier in the sketch (lastPacket, cfg* state, hist* queue, ...).
  *

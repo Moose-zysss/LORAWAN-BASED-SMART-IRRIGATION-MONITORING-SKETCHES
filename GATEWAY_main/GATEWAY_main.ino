@@ -2,7 +2,7 @@
  * @file    Heltec_Firestore_Gateway.ino
  * @brief   LoRa -> Cloud Firestore bridge for Heltec WiFi LoRa 32 V4.3
  *          W5500 Ethernet (preferred), Wi-Fi fallback, MicroSD offline queue.
- * @version 1.3.5-COMPILE-FIXED
+ * @version 2.4
  *
  * IMPORTANT:
  * - Put secret.h beside this .ino before compiling.
@@ -10,7 +10,8 @@
  * - OLED_RST is GPIO21; GPIO47 is intentionally used for SD CS so SD
  *   transactions do not reset the OLED.
  * - Moisture values outside 0..100, including 0xFF, are normalized to 0%.
- * - Next task: Integrate BLE for bluetooth casting
+ * - BLE: local GATT interface (live data, settings, history) lives in
+ *   ble_gateway.h (NimBLE-Arduino 2.x). Keep that file beside this .ino.
  */
 
 #include <Arduino.h>
@@ -49,7 +50,7 @@
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 // =============================== CONFIG ===============================
-#define FW_VERSION          "1.7.0-HISTORY-ONLY"
+#define FW_VERSION          "2.4"
 
 // 1 = print the first bytes of every HTTPS request (Authorization redacted).
 // Set to 0 once Firestore writes are confirmed working.
@@ -329,7 +330,10 @@ uint32_t ethNtpSentAt = 0;
 ResolvingEthClient ethRaw;
 EthernetUDP ethNtpUdp;
 
-NetworkClientSecure wifiTls;
+// Wi-Fi uses the same small-buffer TLS client as Ethernet. The stock
+// NetworkClientSecure needs ~16 KB in + 16 KB out and fails once BLE is running.
+WiFiClient wifiRaw;
+ESP_SSLClient wifiTls;
 ESP_SSLClient ethTls;
 UplinkClient uplinkClient;
 
@@ -425,6 +429,10 @@ void tryPollConfig();
 void configOnUplink(uint8_t pumpFlags);
 void sendConfigPacket();
 
+void bleBegin();
+void bleService();
+void bleOnPacket(const LoRaPayload &p, float rssi, float snr);
+
 // ---- remote config state ----
 static bool     cfgKnown = false, cfgAcked = false, cfgSendDue = false;
 static uint8_t  cfgThreshold = 0, cfgRev = 0, cfgTries = 0;
@@ -460,7 +468,13 @@ void setup() {
     setupSd();
     historyBegin();
 
+    bleBegin();   // before Wi-Fi/TLS so NimBLE gets its heap first; failure is non-fatal
+
+    wifiTls.setClient(&wifiRaw);
     wifiTls.setInsecure();
+    wifiTls.setBufferSizes(4096, 1024);
+    wifiTls.setHandshakeTimeout(15);
+    wifiTls.setSessionTimeout(150);
 
     ethTls.setClient(&ethRaw);
     ethTls.setInsecure();
@@ -537,6 +551,7 @@ void loop() {
     tryFlushLive();
     tryFlushHistory();
     tryPollConfig();
+    bleService();
     serviceFirestoreVerifyRequest();
     logAuthWait();
 
@@ -864,6 +879,7 @@ void applyUplink(Uplink next) {
         ethRaw.stop();
     } else if (prev == UPLINK_WIFI) {
         wifiTls.stop();
+        wifiRaw.stop();
     }
 
     if (next == UPLINK_ETH)
@@ -1246,6 +1262,7 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     strlcpy(live.ts, isoTimestampNow().c_str(), sizeof(live.ts));
     live.pending = true;
 
+    bleOnPacket(p, rssi, snr);   // raw packet -> BLE live characteristic
     configOnUplink(p.pump_flags);
 }
 
@@ -1282,7 +1299,13 @@ void resetFirestoreTransport() {
         uplinkClient.select(&ethTls);
     } else if (activeLink == UPLINK_WIFI) {
         wifiTls.stop();
+        wifiRaw.stop();
         delay(5);
+        wifiTls.setClient(&wifiRaw);
+        wifiTls.setInsecure();
+        wifiTls.setBufferSizes(4096, 1024);
+        wifiTls.setHandshakeTimeout(15);
+        wifiTls.setSessionTimeout(150);
         uplinkClient.select(&wifiTls);
     }
 }
@@ -2173,6 +2196,10 @@ void tryFlushHistory() {
     }
 }
 
+// =============================== BLE ===============================
+// Must stay after the history section and before REMOTE CONFIG (uses their statics).
+#include "ble_gateway.h"
+
 // =============================== REMOTE CONFIG ===============================
 void loadConfigState() {
     cfgRev       = prefs.getUChar("crev", 0);
@@ -2349,7 +2376,7 @@ void updateDisplay() {
 
     display.drawStr(
         0, 9,
-        "Firestore GW v" FW_VERSION);
+        "Irrigauge v" FW_VERSION);
 
     display.drawHLine(0, 11, 128);
 
