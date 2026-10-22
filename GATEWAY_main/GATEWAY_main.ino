@@ -29,6 +29,7 @@
 #include <Dns.h>
 #include <Preferences.h>
 #include <time.h>
+#include <lwip/dns.h>
 #include <sys/time.h>
 
 #ifndef ENABLE_DEBUG
@@ -95,6 +96,7 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define SENSOR_COUNT        3
 #define INVALID_MOISTURE    0xFF
 #define INVALID_HUMIDITY    0xFF
+#define INVALID_TEMPERATURE (-128)   // int8_t sentinel = no DHT reading
 
 #define DISPLAY_UPDATE_MS   1000UL
 #define SENSOR_TIMEOUT_MS   30000UL
@@ -158,10 +160,11 @@ typedef struct __attribute__((packed)) {
     uint16_t sensor3_seq;
     uint8_t  humidity;
     uint8_t  pump_flags;
+    int8_t   temperature;   // whole degrees C, INVALID_TEMPERATURE = no reading
 } LoRaPayload;
 
-static_assert(sizeof(LoRaPayload) == 11,
-              "LoRaPayload must be 11 bytes; check PUMP_NODE_TEST.ino");
+static_assert(sizeof(LoRaPayload) == 12,
+              "LoRaPayload must be 12 bytes; check PUMP_NODE_UART.ino");
 
 // Gateway -> pump node configuration (6 bytes, different length from the uplink).
 typedef struct __attribute__((packed)) {
@@ -297,6 +300,7 @@ struct LastPacketInfo {
     uint8_t moisture[SENSOR_COUNT + 1];
     uint16_t seq[SENSOR_COUNT + 1];
     uint8_t humidity;
+    int8_t  temperature;
     uint8_t pumpFlags;
     float rssi;
     float snr;
@@ -358,6 +362,7 @@ int verifyExpectedS1 = 0;
 int verifyExpectedS2 = 0;
 int verifyExpectedS3 = 0;
 int verifyExpectedHumidity = -1;
+int verifyExpectedTemperature = -1;
 bool verifyExpectedPump[3] = {false, false, false};
 uint32_t activeTaskId = 0;
 uint32_t firestoreSentAt = 0;
@@ -374,6 +379,7 @@ bool sdReady = false;
 struct LiveSample {
     bool pending;
     uint8_t s1, s2, s3, hum, pf;
+    int8_t  temp;
     char ts[21];
 };
 LiveSample live = {};
@@ -905,6 +911,70 @@ void applyUplink(Uplink next) {
     Serial.println();
 }
 
+// Fallback when UDP/123 (NTP) is blocked: read the clock from the "Date:" header
+// of an HTTP(S) response. Accuracy ~1 s, plenty for token signing.
+static bool dateHeaderSync(Client &c, const char *host) {
+    c.print("HEAD / HTTP/1.1\r\nHost: ");
+    c.print(host);
+    c.print("\r\nConnection: close\r\n\r\n");
+
+    bool ok = false;
+    const uint32_t t0 = millis();
+    while ((c.connected() || c.available()) && millis() - t0 < 6000UL) {
+        if (!c.available()) { delay(10); continue; }
+        String line = c.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0) break;                    // end of headers
+        if (!line.startsWith("Date:") && !line.startsWith("date:")) continue;
+
+        String v = line.substring(5);
+        v.trim();
+        struct tm tmv = {};
+        if (!strptime(v.c_str(), "%a, %d %b %Y %H:%M:%S", &tmv)) break;
+
+        // Timezone-independent UTC conversion (days-from-civil).
+        long y = tmv.tm_year + 1900L;
+        long m = tmv.tm_mon + 1;
+        long d = tmv.tm_mday;
+        y -= (m <= 2);
+        long era = (y >= 0 ? y : y - 399) / 400;
+        long yoe = y - era * 400;
+        long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long days = era * 146097 + doe - 719468;
+        time_t epoch = (time_t)(days * 86400L + tmv.tm_hour * 3600L +
+                                tmv.tm_min * 60L + tmv.tm_sec);
+        if (epoch < (time_t)HISTORY_MIN_EPOCH) break;
+
+        struct timeval tv = { epoch, 0 };
+        settimeofday(&tv, nullptr);
+        ok = true;
+        break;
+    }
+    return ok;
+}
+
+static bool httpDateSync() {
+    // 1) HTTPS on 443 - the same port Firebase needs. The TLS client is
+    //    insecure (no cert/time check) and idle here: Firebase auth only
+    //    starts after the clock is valid.
+    bool ok = false;
+    bool conn = wifiTls.connect("oauth2.googleapis.com", 443);
+    Serial.printf("[NTP] HTTPS time connect (443) -> %s\n", conn ? "ok" : "FAILED");
+    if (conn) ok = dateHeaderSync(wifiTls, "oauth2.googleapis.com");
+    wifiTls.stop();
+    wifiRaw.stop();
+    if (ok) return true;
+
+    // 2) Plain HTTP on 80.
+    WiFiClient c;
+    conn = c.connect("www.google.com", 80, 4000);
+    Serial.printf("[NTP] HTTP time connect (80) -> %s\n", conn ? "ok" : "FAILED");
+    if (conn) ok = dateHeaderSync(c, "www.google.com");
+    c.stop();
+    return ok;
+}
+
 // =============================== TIME ===============================
 void serviceTime() {
     if (!isOnline()) return;
@@ -921,11 +991,47 @@ void serviceTime() {
         (millis() - lastNtpSync > NTP_RESYNC_MS);
 
     if (activeLink == UPLINK_WIFI) {
+        static uint32_t sntpArmedAt = 0;
+
         if (due && !wifiSntpArmed) {
-            configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+            // Some routers hand out no/broken DNS. Fill empty lwIP DNS slots
+            // with public resolvers so name lookups (NTP, Google) still work.
+            const uint8_t fbDns[2][4] = {{8, 8, 8, 8}, {1, 1, 1, 1}};
+            for (int i = 0; i < 2; i++) {
+                const ip_addr_t *cur = dns_getserver(i);
+                if (!cur || ip_addr_isany(cur)) {
+                    ip_addr_t fb;
+                    IP_ADDR4(&fb, fbDns[i][0], fbDns[i][1], fbDns[i][2], fbDns[i][3]);
+                    dns_setserver(i, &fb);
+                }
+            }
+            // Third server is a literal IP (Cloudflare) so it works without DNS.
+            configTime(0, 0, "pool.ntp.org", "time.google.com", "162.159.200.1");
             wifiSntpArmed = true;
+            sntpArmedAt = millis();
             if (ntpSynced)
                 lastNtpSync = millis();
+        } else if (!ntpSynced && wifiSntpArmed &&
+                   millis() - sntpArmedAt > 20000UL) {
+            // Still no time: report why, then restart SNTP (it is otherwise
+            // armed only once per connection and never retried).
+            IPAddress ntpIp;
+            IPAddress googIp;
+            bool dnsNtp = WiFi.hostByName("pool.ntp.org", ntpIp) == 1;
+            bool dnsGoog = WiFi.hostByName("oauth2.googleapis.com", googIp) == 1;
+            Serial.printf("[NTP] No time after 20s | gw=%s dns=%s | DNS pool.ntp.org=%s oauth2.googleapis.com=%s\n",
+                          WiFi.gatewayIP().toString().c_str(),
+                          WiFi.dnsIP().toString().c_str(),
+                          dnsNtp ? ntpIp.toString().c_str() : "FAIL",
+                          dnsGoog ? googIp.toString().c_str() : "FAIL");
+            if (dnsNtp && dnsGoog) {
+                Serial.println("[NTP] DNS OK -> router/ISP likely blocks UDP port 123 (NTP)");
+                Serial.println(httpDateSync()
+                    ? "[NTP] Time set from HTTP Date header (fallback)"
+                    : "[NTP] HTTP(S) time fallback failed - retrying");
+            } else
+                Serial.println("[NTP] DNS failing -> router has no working internet/DNS");
+            wifiSntpArmed = false;   // re-arm on next pass
         }
     } else {
         serviceEthNtp(due);
@@ -1235,6 +1341,7 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     lastPacket.seq[3] = p.sensor3_seq;
 
     lastPacket.humidity = p.humidity;
+    lastPacket.temperature = p.temperature;
     lastPacket.pumpFlags = p.pump_flags;
     lastPacket.rssi = rssi;
     lastPacket.snr = snr;
@@ -1242,10 +1349,11 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     lastPacket.valid = true;
 
     Serial.printf(
-        "[LoRa] RX S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% P:%d%d%d "
+        "[LoRa] RX S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% T:%dC P:%d%d%d "
         "RSSI:%.1f SNR:%.1f\n",
         s1, s2, s3,
         p.humidity,
+        (int)p.temperature,
         (p.pump_flags >> 0) & 1,
         (p.pump_flags >> 1) & 1,
         (p.pump_flags >> 2) & 1,
@@ -1258,6 +1366,7 @@ void handlePacket(const LoRaPayload &p, float rssi, float snr) {
     live.s2 = s2;
     live.s3 = s3;
     live.hum = p.humidity;
+    live.temp = p.temperature;
     live.pf = p.pump_flags;
     strlcpy(live.ts, isoTimestampNow().c_str(), sizeof(live.ts));
     live.pending = true;
@@ -1473,6 +1582,7 @@ static bool firestorePatchRecord(
     int expectedS2,
     int expectedS3,
     int expectedHumidity,
+    int expectedTemperature,
     const bool expectedPump[3]) {
 
     // FirestoreClient provides a synchronous overload for PATCH.  This is
@@ -1483,9 +1593,9 @@ static bool firestorePatchRecord(
     resetFirestoreTransport();
 
     Serial.printf(
-        "[Firestore] WRITE PATCH path=%s link=%s expected=(%d,%d,%d,H=%d,P=%d%d%d)\n",
+        "[Firestore] WRITE PATCH path=%s link=%s expected=(%d,%d,%d,H=%d,T=%d,P=%d%d%d)\n",
         documentPath.c_str(), activeUplink(),
-        expectedS1, expectedS2, expectedS3, expectedHumidity,
+        expectedS1, expectedS2, expectedS3, expectedHumidity, expectedTemperature,
         expectedPump[0] ? 1 : 0,
         expectedPump[1] ? 1 : 0,
         expectedPump[2] ? 1 : 0);
@@ -1562,6 +1672,9 @@ static bool firestorePatchRecord(
     const int gotH = (expectedHumidity >= 0)
         ? readIntField("humidity", -9999)
         : -1;
+    const int gotT = (expectedTemperature != INVALID_TEMPERATURE)
+        ? readIntField("Temperature", -9999)
+        : INVALID_TEMPERATURE;
     const bool gotP1 = readBoolField("pump1_active", false);
     const bool gotP2 = readBoolField("pump2_active", false);
     const bool gotP3 = readBoolField("pump3_active", false);
@@ -1571,15 +1684,16 @@ static bool firestorePatchRecord(
         gotS2 == expectedS2 &&
         gotS3 == expectedS3 &&
         (expectedHumidity < 0 || gotH == expectedHumidity) &&
+        (expectedTemperature == INVALID_TEMPERATURE || gotT == expectedTemperature) &&
         gotP1 == expectedPump[0] &&
         gotP2 == expectedPump[1] &&
         gotP3 == expectedPump[2];
 
     Serial.printf(
-        "[Firestore] WRITE RESPONSE STORED=(%d,%d,%d,H=%d,P=%d%d%d) expected=(%d,%d,%d,H=%d,P=%d%d%d)\n",
-        gotS1, gotS2, gotS3, gotH,
+        "[Firestore] WRITE RESPONSE STORED=(%d,%d,%d,H=%d,T=%d,P=%d%d%d) expected=(%d,%d,%d,H=%d,T=%d,P=%d%d%d)\n",
+        gotS1, gotS2, gotS3, gotH, gotT,
         gotP1 ? 1 : 0, gotP2 ? 1 : 0, gotP3 ? 1 : 0,
-        expectedS1, expectedS2, expectedS3, expectedHumidity,
+        expectedS1, expectedS2, expectedS3, expectedHumidity, expectedTemperature,
         expectedPump[0] ? 1 : 0,
         expectedPump[1] ? 1 : 0,
         expectedPump[2] ? 1 : 0);
@@ -1636,6 +1750,8 @@ void tryFlushLive() {
     const int s3 = live.s3;
     const int hum = live.hum;
     const bool humValid = (hum != INVALID_HUMIDITY);
+    const int temp = live.temp;
+    const bool tempValid = (temp != INVALID_TEMPERATURE);
     bool expectedPump[3];
     for (int i = 0; i < 3; i++)
         expectedPump[i] = ((live.pf >> i) & 1) != 0;
@@ -1647,6 +1763,7 @@ void tryFlushLive() {
     // 255 = node had no valid humidity: leave the cloud value untouched.
     String maskFields = "sensor1_moisture,sensor2_moisture,sensor3_moisture";
     if (humValid) maskFields += ",humidity";
+    if (tempValid) maskFields += ",Temperature";
     for (int i = 0; i < 3; i++) {
         maskFields += ",";
         maskFields += pumpNames[i];
@@ -1664,6 +1781,8 @@ void tryFlushLive() {
         f["sensor3_moisture"]["integerValue"] = String(s3);
         if (humValid)
             f["humidity"]["integerValue"] = String(hum);
+        if (tempValid)
+            f["Temperature"]["integerValue"] = String(temp);
         for (int i = 0; i < 3; i++)
             f[pumpNames[i]]["booleanValue"] = expectedPump[i];
         if (haveTs)
@@ -1675,12 +1794,13 @@ void tryFlushLive() {
         String(FIRESTORE_COLLECTION) + "/" + GATEWAY_DEVICE_ID;
 
     Serial.printf(
-        "[Firestore] LIVE task=%u link=%s path=%s values=(%d,%d,%d,H=%d,P=%d%d%d)\n",
+        "[Firestore] LIVE task=%u link=%s path=%s values=(%d,%d,%d,H=%d,T=%d,P=%d%d%d)\n",
         (unsigned)(activeTaskId + 1),
         activeUplink(),
         documentPath.c_str(),
         s1, s2, s3,
         humValid ? hum : -1,
+        tempValid ? temp : INVALID_TEMPERATURE,
         expectedPump[0] ? 1 : 0,
         expectedPump[1] ? 1 : 0,
         expectedPump[2] ? 1 : 0);
@@ -1704,6 +1824,7 @@ void tryFlushLive() {
             documentPath, maskFields, bodyJson,
             s1, s2, s3,
             humValid ? hum : -1,
+            tempValid ? temp : INVALID_TEMPERATURE,
             expectedPump);
 
         if (!verified && isPermanentHttpError(lastWriteHttpCode)) {
@@ -1757,7 +1878,7 @@ void tryFlushLive() {}
 // <winStart> = UTC epoch seconds of the window start, aligned to 600 s. The
 // PATCH is an upsert on a deterministic path, so retries / reboots / replays
 // of the same window can never create duplicates.
-// Fields: averageMoisture(int) averageHumidity(int) pumpStatus(bool)
+// Fields: averageMoisture(int) averageHumidity(int) averageTemperature(int) pumpStatus(bool)
 //         historyTimeStamp(timestamp = window END, UTC).
 // pumpStatus is a boolean: true if ANY pump was on in ANY packet during the window.
 
@@ -1767,6 +1888,8 @@ struct HistoryWindow {
     uint32_t start;
     uint32_t moistSum, moistCnt;
     uint32_t humSum, humCnt;
+    int32_t  tempSum;
+    uint32_t tempCnt;
     uint8_t  pump;
 };
 static HistoryWindow hw = {};
@@ -1995,6 +2118,10 @@ static void historyFinalizeWindow() {
     d["m"] = avgM;
     if (hw.humCnt > 0)
         d["h"] = (hw.humSum + hw.humCnt / 2) / hw.humCnt;   // omitted when no valid humidity
+    if (hw.tempCnt > 0) {                                   // omitted when no valid temperature
+        const int32_t c = (int32_t)hw.tempCnt;
+        d["t"] = (hw.tempSum >= 0 ? hw.tempSum + c / 2 : hw.tempSum - c / 2) / c;  // round half away from 0
+    }
     d["pf"] = hw.pump;
     d["end"] = endEpoch;
 
@@ -2051,6 +2178,9 @@ void historyAddSample(const LoRaPayload &p) {
         if (raw[i] <= 100) { hw.moistSum += raw[i]; hw.moistCnt++; }
     }
     if (p.humidity <= 100) { hw.humSum += p.humidity; hw.humCnt++; }
+    if (p.temperature != INVALID_TEMPERATURE && p.temperature >= -40 && p.temperature <= 80) {
+        hw.tempSum += p.temperature; hw.tempCnt++;
+    }
 
     hw.pump |= (p.pump_flags & 0x07);   // OR: any pump on at any point in the window
 }
@@ -2058,7 +2188,7 @@ void historyAddSample(const LoRaPayload &p) {
 // ---- upload (independent of tryFlushLive; shares only the TLS transport) ----
 static bool firestoreHistoryPatch(const String &docPath, const String &maskCsv,
                                   const String &body,
-                                  int expM, int expH, bool expP) {
+                                  int expM, int expH, int expT, bool expP) {
     resetFirestoreTransport();
     lastWriteHttpCode = 0;
 
@@ -2100,6 +2230,7 @@ static bool firestoreHistoryPatch(const String &docPath, const String &maskCsv,
         !fields["pumpStatus"]["booleanValue"].isNull() &&
         fields["pumpStatus"]["booleanValue"].as<bool>() == expP &&
         (expH < 0 || getInt("averageHumidity", -9999) == expH) &&
+        (expT == INVALID_TEMPERATURE || getInt("averageTemperature", -9999) == expT) &&
         !fields["historyTimeStamp"]["timestampValue"].isNull();
 
     if (!match) {
@@ -2145,11 +2276,14 @@ void tryFlushHistory() {
     const int m = rec["m"].as<int>();
     const bool haveH = !rec["h"].isNull();
     const int h = haveH ? rec["h"].as<int>() : -1;
+    const bool haveT = !rec["t"].isNull();
+    const int t = haveT ? rec["t"].as<int>() : INVALID_TEMPERATURE;
     const bool pumpOn = (((int)(rec["pf"] | 0)) & 0x07) != 0;
     const String ts = histIso(rec["end"].as<uint32_t>());
 
     String mask = "averageMoisture";
     if (haveH) mask += ",averageHumidity";
+    if (haveT) mask += ",averageTemperature";
     mask += ",pumpStatus,historyTimeStamp";
 
     String body;
@@ -2158,6 +2292,7 @@ void tryFlushHistory() {
         JsonObject f = bj["fields"].to<JsonObject>();
         f["averageMoisture"]["integerValue"] = String(m);   // REST integers are strings
         if (haveH) f["averageHumidity"]["integerValue"] = String(h);
+        if (haveT) f["averageTemperature"]["integerValue"] = String(t);
         f["pumpStatus"]["booleanValue"] = pumpOn;
         f["historyTimeStamp"]["timestampValue"] = ts;
         serializeJson(bj, body);
@@ -2166,12 +2301,12 @@ void tryFlushHistory() {
     const String docPath = String(HISTORY_COLLECTION) + "/" + GATEWAY_DEVICE_ID +
                            "/" + HISTORY_SUBCOLLECTION + "/" + String(w);
 
-    Serial.printf("[HIST] UPLOAD %s link=%s queued=%u avgM=%d avgH=%d pump=%d ts=%s\n",
+    Serial.printf("[HIST] UPLOAD %s link=%s queued=%u avgM=%d avgH=%d avgT=%d pump=%d ts=%s\n",
                   docPath.c_str(), activeUplink(), (unsigned)histQueued,
-                  m, h, pumpOn ? 1 : 0, ts.c_str());
+                  m, h, t, pumpOn ? 1 : 0, ts.c_str());
 
     firestoreBusy = true;
-    const bool ok = firestoreHistoryPatch(docPath, mask, body, m, h, pumpOn);
+    const bool ok = firestoreHistoryPatch(docPath, mask, body, m, h, t, pumpOn);
     firestoreBusy = false;
     firestoreTransportResetPending = true;
 
@@ -2377,6 +2512,20 @@ void updateDisplay() {
     display.drawStr(
         0, 9,
         "Irrigauge v" FW_VERSION);
+
+    if (lastPacket.valid &&
+        lastPacket.temperature != INVALID_TEMPERATURE) {
+
+        char tBuf[12];
+
+        snprintf(
+            tBuf,
+            sizeof(tBuf),
+            "T:%dC",
+            (int)lastPacket.temperature);
+
+        display.drawStr(128 - 6 * strlen(tBuf), 9, tBuf);
+    }
 
     display.drawHLine(0, 11, 128);
 

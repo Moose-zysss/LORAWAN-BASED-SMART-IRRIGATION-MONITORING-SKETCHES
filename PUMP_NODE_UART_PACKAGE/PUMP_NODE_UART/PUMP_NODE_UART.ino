@@ -67,8 +67,26 @@
 
 // Application
 #define SENSOR_COUNT        3
-#define DRY_VALUE           2600
-#define WET_VALUE           1800
+
+// ======================= SOIL SENSOR CALIBRATION ==========================
+// HOW TO CALIBRATE (do it once per sensor):
+//   1. Watch the Serial Monitor:  [DATA] S1 Raw=2412 Moisture=...
+//   2. DRY : sensor in open air  -> note the typical Raw value
+//   3. WET : sensor in water (up to the line) or in soaked, drained soil
+//            -> note the typical Raw value
+//   4. Type the two numbers into the table below for that sensor.
+// Capacitive sensors: DRY gives the HIGHER number, WET the LOWER number.
+// Every sensor is different, so each one has its own row.
+struct Calib { uint16_t dry; uint16_t wet; };
+
+//                           dry    wet
+static const Calib CAL[SENSOR_COUNT + 1] = {
+    {    0,    0 },   // index 0 is unused - leave it
+    { 2600, 1800 },   // Sensor 1
+    { 2600, 1800 },   // Sensor 2
+    { 2600, 1800 },   // Sensor 3
+};
+// ==========================================================================
 #define INVALID_MOISTURE    0xFF
 #define INVALID_BATTERY     (-1)
 
@@ -110,6 +128,7 @@
 
 #define DHT_TIMEOUT_MS      30000UL     // no good DHT frame for this long -> invalid
 #define INVALID_HUMIDITY    0xFF
+#define INVALID_TEMPERATURE (-128)   // int8_t sentinel = no DHT reading
 
 // ---- Irrigation tuning -----------------------------------------------------
 // Pump N is controlled by moisture sensor N.
@@ -163,9 +182,10 @@ typedef struct __attribute__((packed)) {
     uint16_t sensor3_seq;
     uint8_t  humidity;       // 0-100 %, INVALID_HUMIDITY (0xFF) = no reading
     uint8_t  pump_flags;     // bit0 = pump1_active, bit1 = pump2, bit2 = pump3
+    int8_t   temperature;    // whole degrees C, INVALID_TEMPERATURE (-128) = no reading
 } LoRaPayload;
 
-static_assert(sizeof(LoRaPayload) == 11,
+static_assert(sizeof(LoRaPayload) == 12,
               "LoRaPayload must be 11 bytes; check gateway sketch.");
 
 // Gateway -> pump node configuration (6 bytes) — MUST match the gateway.
@@ -207,6 +227,7 @@ PumpState pumps[PUMP_COUNT];
 HardwareSerial bridgeLink(1);
 uint8_t  humidityPct       = INVALID_HUMIDITY;
 int16_t  temperatureCentiC = 0;
+int8_t   temperatureC      = INVALID_TEMPERATURE;   // sent over LoRa
 uint32_t lastDhtGood       = 0;
 
 uint8_t  bridgeBuf[BR_MAX_FRAME];
@@ -253,7 +274,7 @@ void processBridgeBuffer();
 void handleBridgeFrame(uint8_t type, const uint8_t *payload, uint8_t len);
 uint8_t crc8(const uint8_t *data, size_t len);
 uint8_t pumpFlags();
-uint8_t rawToMoisturePercent(uint16_t raw);
+uint8_t rawToMoisturePercent(uint8_t id, uint16_t raw);
 void handleError(const char *msg);
 void loadConfig();
 void applyConfig(uint8_t rev, uint8_t thr, uint16_t durS, bool save);
@@ -268,6 +289,9 @@ void setup() {
     Serial.begin(SERIAL_BAUD);
     delay(1000);
     Serial.printf("\n[BOOT] Heltec V4 Pump Node v%s\n", FW_VERSION);
+    for (int i = 1; i <= SENSOR_COUNT; i++) {
+        Serial.printf("[CAL] S%d dry=%u wet=%u\n", i, CAL[i].dry, CAL[i].wet);
+    }
 
     for (int i = 1; i <= SENSOR_COUNT; i++) {
         sensors[i].received   = false;
@@ -478,6 +502,7 @@ void handleBridgeFrame(uint8_t type, const uint8_t *payload, uint8_t len) {
         bridgeDhtRx++;
         humidityPct       = (uint8_t)constrain((int)lroundf(d.humidityCentiPct / 100.0f), 0, 100);
         temperatureCentiC = d.temperatureCentiC;
+        temperatureC      = (int8_t)constrain((int)lroundf(d.temperatureCentiC / 100.0f), -40, 80);
         lastDhtGood       = millis();
         Serial.printf("[UART-DHT] H=%.2f%% T=%.2fC\n",
                       d.humidityCentiPct / 100.0f, d.temperatureCentiC / 100.0f);
@@ -498,13 +523,14 @@ void serviceBridge() {
 
     if (humidityPct != INVALID_HUMIDITY && millis() - lastDhtGood > DHT_TIMEOUT_MS) {
         humidityPct = INVALID_HUMIDITY;
-        Serial.println("[UART-DHT] Timeout; humidity marked invalid");
+        temperatureC = INVALID_TEMPERATURE;
+        Serial.println("[UART-DHT] Timeout; humidity/temperature marked invalid");
         loraSendPending = true;
     }
 }
 
 void updateSensorData(uint8_t id, uint16_t raw, int16_t battery_mv, uint16_t seq) {
-    sensors[id].moisture   = rawToMoisturePercent(raw);
+    sensors[id].moisture   = rawToMoisturePercent(id, raw);
     sensors[id].battery_mv = battery_mv;
     sensors[id].seq_num    = seq;
     sensors[id].last_seen  = millis();
@@ -539,6 +565,7 @@ void sendLoRaPacket() {
     payload.sensor3_seq      = sensors[3].received ? sensors[3].seq_num  : 0;
     payload.humidity         = humidityPct;
     payload.pump_flags       = pumpFlags();
+    payload.temperature      = temperatureC;
 
     femTx();
     int state = radio.transmit((uint8_t *)&payload, sizeof(payload));
@@ -547,11 +574,12 @@ void sendLoRaPacket() {
     radio.startReceive();
 
     if (state == RADIOLIB_ERR_NONE) {
-        Serial.printf("[LoRa] TX OK | S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% P:%d%d%d | UART sens=%lu dht=%lu bad=%lu\n",
+        Serial.printf("[LoRa] TX OK | S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% T:%dC P:%d%d%d | UART sens=%lu dht=%lu bad=%lu\n",
                       payload.sensor1_moisture,
                       payload.sensor2_moisture,
                       payload.sensor3_moisture,
                       payload.humidity,
+                      (int)payload.temperature,
                       pumps[0].active, pumps[1].active, pumps[2].active,
                       (unsigned long)bridgeSensorRx,
                       (unsigned long)bridgeDhtRx,
@@ -730,9 +758,11 @@ void serviceLoraRx() {
 // =========================================================================
 //  UTILITIES
 // =========================================================================
-uint8_t rawToMoisturePercent(uint16_t raw) {
-    int percent = map(raw, DRY_VALUE, WET_VALUE, 0, 100);
-    return (uint8_t)constrain(percent, 0, 100);
+uint8_t rawToMoisturePercent(uint8_t id, uint16_t raw) {
+    const Calib &c = CAL[id];
+    if (c.dry == c.wet) return 0;                       // avoid divide-by-zero
+    long percent = map((long)raw, (long)c.dry, (long)c.wet, 0, 100);
+    return (uint8_t)constrain(percent, 0L, 100L);
 }
 
 void handleError(const char *msg) {
