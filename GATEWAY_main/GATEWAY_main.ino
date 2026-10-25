@@ -2,7 +2,7 @@
  * @file    Heltec_Firestore_Gateway.ino
  * @brief   LoRa -> Cloud Firestore bridge for Heltec WiFi LoRa 32 V4.3
  *          W5500 Ethernet (preferred), Wi-Fi fallback, MicroSD offline queue.
- * @version 2.4
+ * @version 2.5
  *
  * IMPORTANT:
  * - Put secret.h beside this .ino before compiling.
@@ -51,7 +51,7 @@
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
 // =============================== CONFIG ===============================
-#define FW_VERSION          "2.4"
+#define FW_VERSION          "2.5"
 
 // 1 = print the first bytes of every HTTPS request (Authorization redacted).
 // Set to 0 once Firestore writes are confirmed working.
@@ -150,6 +150,22 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define CFG_MAX_TRIES            5
 #define CFG_BACKOFF_MS           600000UL
 
+// ---- Pump-node offline history backfill (LoRa) ----
+// While this gateway is unreachable the pump node keeps 10-minute averages and
+// stamps them with an AGE only. The gateway owns the time: it converts
+// age -> window start, accepts only windows newer than the newest record in
+// Firebase (snapshot taken when the transfer starts) and older than the first
+// window it records itself, then pushes them through the normal history queue.
+#define GW_CMD_MAGIC             0xA9     // gateway -> node (5 bytes)
+#define HIST_MAGIC               0xB9     // node -> gateway (14 bytes)
+#define GW_CMD_ACK               0
+#define GW_CMD_NEXT              1
+#define HIST_NONE_ID             0xFFFF
+#define PF_HIST_PENDING          0x80     // pump_flags bit7: node holds unsent history
+#define GW_ACK_MIN_MS            30000UL  // "alive" ack to the node at most this often
+#define HIST_SYNC_BATCH          8        // records per uplink, keeps live data flowing
+#define HIST_SYNC_RETRY_MS       60000UL  // back-off after a failed Firebase lookup
+
 // =============================== PACKET ===============================
 typedef struct __attribute__((packed)) {
     uint8_t  sensor1_moisture;
@@ -175,6 +191,29 @@ typedef struct __attribute__((packed)) {
     uint8_t  crc;
 } ConfigPacket;
 static_assert(sizeof(ConfigPacket) == 6, "ConfigPacket must match PUMP_NODE");
+
+// Gateway -> pump node (5 bytes): alive ack + history handshake. Must match PUMP_NODE.
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;          // GW_CMD_MAGIC
+    uint8_t  cmd;            // GW_CMD_ACK / GW_CMD_NEXT
+    uint16_t ackId;          // node may erase records up to and including this id
+    uint8_t  crc;
+} GwCmdPacket;
+static_assert(sizeof(GwCmdPacket) == 5, "GwCmdPacket must match PUMP_NODE");
+
+// Pump node -> gateway (14 bytes): one 10-minute record, age instead of time.
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;          // HIST_MAGIC
+    uint16_t id;
+    uint32_t ageS;           // seconds since the END of the window, at node transmit time
+    uint8_t  m;              // average moisture 0-100 %
+    uint8_t  h;              // average humidity, 0xFF = none
+    int8_t   t;              // average temperature, -128 = none
+    uint8_t  pf;             // bit0-2 pump on at any time in the window
+    uint16_t remaining;      // records the node still holds after this one
+    uint8_t  crc;
+} HistPacket;
+static_assert(sizeof(HistPacket) == 14, "HistPacket must match PUMP_NODE");
 
 // =============================== UPLINK CLIENT ===============================
 // These objects are defined below the client wrapper. Forward declarations
@@ -435,6 +474,9 @@ void tryPollConfig();
 void configOnUplink(uint8_t pumpFlags);
 void sendConfigPacket();
 
+void gwReplyToUplink(uint8_t pumpFlags);
+void historyOnPumpRecord(const HistPacket &r);
+
 void bleBegin();
 void bleService();
 void bleOnPacket(const LoRaPayload &p, float rssi, float snr);
@@ -445,6 +487,15 @@ static uint8_t  cfgThreshold = 0, cfgRev = 0, cfgTries = 0;
 static uint16_t cfgDurationS = 0;
 static uint32_t cfgLastTx = 0, lastCfgPoll = 0;
 
+// ---- pump-node history backfill state ----
+static uint32_t lastGwAckTx   = 0;
+static uint16_t syncAckId     = HIST_NONE_ID;   // newest record id queued here
+static bool     syncActive    = false;          // Firebase snapshot valid for this transfer
+static uint32_t syncLastFbW   = 0;              // newest window already in Firebase
+static uint32_t syncLimitW    = 0;              // windows >= this are recorded by the gateway itself
+static uint8_t  syncBatchLeft = 0;
+static uint32_t syncRetryAt   = 0;
+
 static void femTx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, HIGH); }
 static void femRx() { digitalWrite(FEM_EN, LOW);  digitalWrite(FEM_PA, LOW);  }
 
@@ -453,6 +504,13 @@ static void femRx() { digitalWrite(FEM_EN, LOW);  digitalWrite(FEM_PA, LOW);  }
 static uint8_t cfgChecksum(const uint8_t *b) {
     uint8_t x = 0xA5;
     for (size_t i = 0; i < 5; i++) x ^= b[i];   // all bytes before crc (6 - 1)
+    return x;
+}
+
+// Same seed/algorithm as the pump node's linkChecksum() (GwCmdPacket / HistPacket).
+static uint8_t linkChecksum(const uint8_t *b, size_t n) {
+    uint8_t x = 0xA5;
+    for (size_t i = 0; i < n; i++) x ^= b[i];
     return x;
 }
 
@@ -1300,10 +1358,26 @@ void serviceLora() {
             handlePacket(payload,
                          radio.getRSSI(),
                          radio.getSNR());
-            if (cfgSendDue) sendConfigPacket();
+
+            // Every reply (config, ack or history request) tells the pump node the
+            // gateway is alive. Config has priority; it counts as the ack.
+            bool cfgTx = false;
+            if (cfgSendDue) {
+                const uint32_t before = cfgLastTx;
+                sendConfigPacket();
+                cfgTx = (cfgLastTx != before);   // false when it was skipped (back-off)
+            }
+            if (cfgTx) lastGwAckTx = millis();
+            else       gwReplyToUplink(payload.pump_flags);
         } else {
             Serial.printf("[LoRa] readData failed (%d)\n", state);
         }
+    } else if (len == sizeof(HistPacket)) {
+        HistPacket hp;
+        if (radio.readData((uint8_t *)&hp, sizeof(hp)) == RADIOLIB_ERR_NONE)
+            historyOnPumpRecord(hp);
+        else
+            Serial.println("[SYNC] history readData failed");
     } else {
         uint8_t junk[64];
 
@@ -2329,6 +2403,182 @@ void tryFlushHistory() {
         noteUplinkFailure();
         histCooldownUntil = millis() + HISTORY_FLUSH_RETRY_MS;
     }
+}
+
+
+// ---- pump-node offline history backfill ----
+// Newest window id already stored in Firebase, taken from the doc id (= window
+// start epoch). 0 = collection empty. Returns false on any transport error.
+static bool historyFetchLastFirebaseW(uint32_t &outW) {
+    outW = 0;
+
+    const String url = String("/v1/projects/") + FIREBASE_PROJECT_ID +
+                       "/databases/(default)/documents/" + HISTORY_COLLECTION + "/" +
+                       GATEWAY_DEVICE_ID + ":runQuery";
+    const String body =
+        String("{\"structuredQuery\":{\"from\":[{\"collectionId\":\"") + HISTORY_SUBCOLLECTION +
+        "\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"historyTimeStamp\"},"
+        "\"direction\":\"DESCENDING\"}],\"limit\":1,"
+        "\"select\":{\"fields\":[{\"fieldPath\":\"historyTimeStamp\"}]}}}";
+
+    resetFirestoreTransport();
+    firestoreBusy = true;
+    String resp;
+    int code = 0;
+    const bool ok = rawFirestoreRequest("POST", url, body, resp, code);
+    firestoreBusy = false;
+    firestoreTransportResetPending = true;
+    firestoreCooldownUntil = millis() + FIRESTORE_TLS_COOLDOWN_MS;
+
+    if (!ok || code != 200) {
+        Serial.printf("[SYNC] last-record query failed http=%d\n", code);
+        if (code == 0) noteUplinkFailure();
+        return false;
+    }
+
+    JsonDocument json;
+    if (deserializeJson(json, resp)) { Serial.println("[SYNC] last-record query: bad JSON"); return false; }
+
+    JsonVariant name = json[0]["document"]["name"];
+    if (name.isNull()) return true;                       // no history yet
+    const char *path = name.as<const char *>();
+    const char *slash = path ? strrchr(path, '/') : nullptr;
+    outW = (uint32_t)strtoul(slash ? slash + 1 : (path ? path : "0"), nullptr, 10);
+    return true;
+}
+
+// True when a transfer may run: online, Firebase ready, real time known, and the
+// newest Firebase record looked up (once per transfer, then frozen).
+static bool histSyncReady() {
+    if (syncActive) return true;
+    if (syncRetryAt != 0 && (int32_t)(syncRetryAt - millis()) > 0) return false;
+    if (firestoreBusy || !isOnline() || !firebaseStarted || !app.ready()) return false;
+    if (firestoreCooldownUntil != 0 &&
+        (int32_t)(firestoreCooldownUntil - millis()) > 0) return false;
+    if (time(nullptr) < (time_t)HISTORY_MIN_EPOCH) return false;
+
+    serviceHistoryWindow();
+    if (!hw.active) return false;
+
+    uint32_t lastW = 0;
+    if (!historyFetchLastFirebaseW(lastW)) {
+        syncRetryAt = millis() + HIST_SYNC_RETRY_MS;
+        return false;
+    }
+    syncLastFbW = lastW;
+    // Windows the gateway records itself start here (a skipped partial first window is open to backfill).
+    syncLimitW  = hw.start + ((hw.partial && !HISTORY_UPLOAD_PARTIAL) ? HISTORY_WINDOW_S : 0);
+    syncActive  = true;
+    syncRetryAt = 0;
+    Serial.printf("[SYNC] transfer start: Firebase newest=%u, accept windows in (%u, %u)\n",
+                  (unsigned)syncLastFbW, (unsigned)syncLastFbW, (unsigned)syncLimitW);
+    return true;
+}
+
+static void sendGwCmd(uint8_t cmd, uint16_t ackId) {
+    GwCmdPacket c;
+    c.magic = GW_CMD_MAGIC;
+    c.cmd   = cmd;
+    c.ackId = ackId;
+    c.crc   = linkChecksum((const uint8_t *)&c, sizeof(c) - 1);
+
+    delay(CFG_TX_DELAY_MS);                  // let the pump node switch TX -> RX
+    femTx();
+    int st = radio.transmit((uint8_t *)&c, sizeof(c));
+    femRx();
+    loraFlag = false;                        // TX-done also raised DIO1
+    lastGwAckTx = millis();
+
+    Serial.printf("[SYNC] TX %s ackId=%u -> %s (%d)\n",
+                  cmd == GW_CMD_NEXT ? "NEXT" : "ACK", (unsigned)ackId,
+                  st == RADIOLIB_ERR_NONE ? "OK" : "FAILED", st);
+}
+
+// Called after every regular pump uplink (when no config packet was sent).
+void gwReplyToUplink(uint8_t pumpFlags) {
+    const bool pending = (pumpFlags & PF_HIST_PENDING) != 0;
+
+    if (!pending) {
+        if (syncActive) Serial.println("[SYNC] pump backlog empty - transfer closed");
+        syncActive  = false;                 // next outage gets a fresh Firebase snapshot
+        syncAckId   = HIST_NONE_ID;
+    } else if (histSyncReady()) {
+        syncBatchLeft = HIST_SYNC_BATCH;
+        sendGwCmd(GW_CMD_NEXT, syncAckId);
+        return;
+    }
+
+    if (lastGwAckTx == 0 || millis() - lastGwAckTx >= GW_ACK_MIN_MS)
+        sendGwCmd(GW_CMD_ACK, syncAckId);
+}
+
+// One record from the pump node. Time is derived here, never on the node.
+void historyOnPumpRecord(const HistPacket &r) {
+    const uint16_t id        = r.id;
+    const uint32_t ageS      = r.ageS;
+    const uint8_t  m         = r.m;
+    const uint8_t  h         = r.h;
+    const int8_t   t         = r.t;
+    const uint8_t  pf        = r.pf;
+    const uint16_t remaining = r.remaining;
+
+    if (r.magic != HIST_MAGIC ||
+        r.crc != linkChecksum((const uint8_t *)&r, sizeof(r) - 1)) {
+        Serial.println("[SYNC] invalid history packet ignored");
+        return;
+    }
+    if (!syncActive) {
+        Serial.println("[SYNC] unsolicited history packet ignored");
+        return;
+    }
+
+    if (id == syncAckId) {
+        // Our ack was lost and the node repeated the record: do not queue it twice.
+        Serial.printf("[SYNC] record %u repeated - re-acked\n", (unsigned)id);
+    } else {
+        const uint32_t nowS = (uint32_t)time(nullptr);
+        uint32_t w = 0;
+        bool ok = (nowS >= HISTORY_MIN_EPOCH) && (ageS < nowS - HISTORY_WINDOW_S) && (m <= 100);
+        if (ok) {
+            const uint32_t endS = nowS - ageS;      // window end by the gateway clock
+            // Nearest 600 s grid slot of the node's window [endS-600, endS].
+            w = ((endS - HISTORY_WINDOW_S + HISTORY_WINDOW_S / 2) / HISTORY_WINDOW_S) * HISTORY_WINDOW_S;
+            ok = (w >= HISTORY_MIN_EPOCH) &&
+                 (w > syncLastFbW) &&               // newer than what Firebase already has
+                 (w < syncLimitW) &&                // never over a window recorded here
+                 (w + HISTORY_WINDOW_S <= nowS);    // completed windows only
+        }
+
+        if (ok) {
+            JsonDocument d;
+            d["w"] = w;
+            d["m"] = m;
+            if (h <= 100) d["h"] = h;
+            if (t != INVALID_TEMPERATURE && t >= -40 && t <= 80) d["t"] = t;
+            d["pf"] = pf & 0x07;
+            d["end"] = w + HISTORY_WINDOW_S;
+
+            String line;
+            serializeJson(d, line);
+            if (!histQueueAppend(line)) {
+                // Not stored -> do not acknowledge; the node keeps it and it is retried later.
+                Serial.printf("[SYNC] record %u: history queue full - not acked\n", (unsigned)id);
+                return;
+            }
+            histQueued++;
+            Serial.printf("[SYNC] record %u -> window %u queued: %s (queued=%u)\n",
+                          (unsigned)id, (unsigned)w, line.c_str(), (unsigned)histQueued);
+        } else {
+            Serial.printf("[SYNC] record %u age=%lus rejected (window %u outside (%u, %u))\n",
+                          (unsigned)id, (unsigned long)ageS, (unsigned)w,
+                          (unsigned)syncLastFbW, (unsigned)syncLimitW);
+        }
+        syncAckId = id;                          // consumed (queued or deliberately dropped)
+    }
+
+    if (syncBatchLeft > 0) syncBatchLeft--;
+    if (remaining > 0 && syncBatchLeft > 0) sendGwCmd(GW_CMD_NEXT, syncAckId);
+    else                                    sendGwCmd(GW_CMD_ACK, syncAckId);
 }
 
 // =============================== BLE ===============================

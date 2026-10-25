@@ -18,6 +18,17 @@
  *   its soak time before it can start again. A pump never starts from a
  *   missing / timed-out sensor reading.
  *
+ * OFFLINE HISTORY (v2.5)
+ *   The pump node has no clock and never asks for one. The gateway acknowledges
+ *   pump uplinks over LoRa; if no downlink is heard for GW_OFFLINE_MS the node
+ *   keeps 10-minute averages (moisture / humidity / temperature / pump-on) in a
+ *   RAM ring, stamped only with a record id and the node's own millis(). When the
+ *   gateway is back it asks for the records one by one; each record is sent with
+ *   its AGE in seconds, and the gateway (which owns the real time and knows the
+ *   newest history record already in Firebase) converts age -> window start,
+ *   validates it and queues it. Records are erased only after the gateway has
+ *   acknowledged them.
+ *
  * WIRING (unchanged)
  *   Relay IN1 -> GPIO4 (pump 1)   Relay IN2 -> GPIO5 (pump 2)
  *   Relay IN3 -> GPIO6 (pump 3)   Relay IN4 -> not connected (spare)
@@ -36,7 +47,7 @@
 // =========================================================================
 //  CONFIGURATION
 // =========================================================================
-#define FW_VERSION          "2.4"
+#define FW_VERSION          "2.5"
 #define SERIAL_BAUD         115200
 
 // LoRa parameters (must match receiver node)
@@ -81,10 +92,10 @@ struct Calib { uint16_t dry; uint16_t wet; };
 
 //                           dry    wet
 static const Calib CAL[SENSOR_COUNT + 1] = {
-    {    0,    0 },   // index 0 is unused - leave it
-    { 2600, 1800 },   // Sensor 1
-    { 2600, 1800 },   // Sensor 2
-    { 2600, 1800 },   // Sensor 3
+    {    0,    0 },   // index 0 is unused
+    { 4095, 1500 },   // Sensor 1
+    { 4095, 700 },   // Sensor 2
+    { 4095, 1200 },   // Sensor 3
 };
 // ==========================================================================
 #define INVALID_MOISTURE    0xFF
@@ -133,6 +144,20 @@ static const Calib CAL[SENSOR_COUNT + 1] = {
 // ---- Irrigation tuning -----------------------------------------------------
 // Pump N is controlled by moisture sensor N.
 #define LOW_CONFIRM_READINGS 2          // consecutive low readings before a pump may start
+
+// ---- Offline history (kept while the gateway is unreachable) ----------------
+#define GW_OFFLINE_MS       150000UL    // no downlink from gateway this long -> unavailable
+#define HIST_WINDOW_MS      600000UL    // 10-minute averages (matches gateway HISTORY_WINDOW_S)
+#define HIST_SAMPLE_MS      10000UL     // sampling period inside a window
+#define HIST_RING_SLOTS     1008        // 7 days of windows, 12 bytes each in RAM
+#define HIST_TX_DELAY_MS    300UL       // let the gateway switch TX -> RX
+#define HIST_SYNC_HOLD_MS   15000UL     // no regular uplink while a backlog transfer is running
+#define HIST_NONE_ID        0xFFFF
+#define GW_CMD_MAGIC        0xA9        // gateway -> node: ack / send-next
+#define HIST_MAGIC          0xB9        // node -> gateway: one history record
+#define GW_CMD_ACK          0
+#define GW_CMD_NEXT         1
+#define PF_HIST_PENDING     0x80        // pump_flags bit7: node holds unsent history
 
 // ---- Remote config (received from the gateway over LoRa) -------------------
 #define CFG_MAGIC      0xC7
@@ -198,6 +223,33 @@ typedef struct __attribute__((packed)) {
 } ConfigPacket;
 static_assert(sizeof(ConfigPacket) == 6, "ConfigPacket must match gateway");
 
+// Gateway -> pump node: "I am alive" + history handshake (5 bytes).
+//   cmd NEXT : erase everything up to and including ackId, then send the oldest record.
+//   cmd ACK  : erase everything up to and including ackId, nothing more wanted now.
+//   ackId = HIST_NONE_ID : nothing to acknowledge.
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;          // GW_CMD_MAGIC
+    uint8_t  cmd;            // GW_CMD_ACK / GW_CMD_NEXT
+    uint16_t ackId;
+    uint8_t  crc;
+} GwCmdPacket;
+static_assert(sizeof(GwCmdPacket) == 5, "GwCmdPacket must match gateway");
+
+// Pump node -> gateway: one 10-minute history record (14 bytes). No absolute time:
+// the gateway derives the window from its own clock minus ageS.
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;          // HIST_MAGIC
+    uint16_t id;
+    uint32_t ageS;           // seconds since the END of the window, at transmit time
+    uint8_t  m;              // average moisture 0-100 %
+    uint8_t  h;              // average humidity, 0xFF = none
+    int8_t   t;              // average temperature, -128 = none
+    uint8_t  pf;             // bit0-2: pump was on at any time in the window
+    uint16_t remaining;      // records still stored after this one
+    uint8_t  crc;
+} HistPacket;
+static_assert(sizeof(HistPacket) == 14, "HistPacket must match gateway");
+
 // =========================================================================
 //  GLOBALS
 // =========================================================================
@@ -243,6 +295,26 @@ bool          loraSendPending   = false;
 Preferences   prefs;
 volatile bool rxFlag = false;
 uint8_t       cfgRev = 0;                 // 0 = never configured
+
+// ---- offline history state ----
+struct HistRec { uint32_t endMs; uint16_t id; uint8_t m; uint8_t h; int8_t t; uint8_t pf; };
+static HistRec  histRing[HIST_RING_SLOTS];
+static uint16_t histHead = 0, histCount = 0;
+static uint16_t histNextId = 0;
+static uint32_t histDropped = 0;
+
+struct HistAcc {
+    uint32_t startMs;
+    uint32_t mSum, mCnt, hSum, hCnt, tCnt;
+    int32_t  tSum;
+    uint8_t  pump;
+    bool     sawOffline;     // gateway was unreachable at some point in this window
+};
+static HistAcc  histAcc = {};
+static uint32_t histLastSample = 0;
+static uint32_t lastGwRx = 0;           // last time ANY valid downlink was heard
+static bool     gwOffline = false;
+static uint32_t gwSyncUntil = 0;        // regular uplinks are held back until this time
 void IRAM_ATTR onLoraDio1() { rxFlag = true; }
 
 static void femTx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, HIGH); }
@@ -280,6 +352,10 @@ void loadConfig();
 void applyConfig(uint8_t rev, uint8_t thr, uint16_t durS, bool save);
 void handleConfig(const ConfigPacket &c);
 void serviceLoraRx();
+void setupHistory();
+void serviceHistory();
+void noteGatewayAlive();
+void handleGwCmd(const GwCmdPacket &c);
 
 // =========================================================================
 //  SETUP
@@ -307,6 +383,7 @@ void setup() {
     setupBridge();
     setupDisplay();
     setupLoRa();
+    setupHistory();
     radio.startReceive();
 
     updateDisplay();
@@ -335,13 +412,16 @@ void loop() {
     serviceLoraRx();
     serviceBridge();
     servicePumps();
+    serviceHistory();
 
     // Heartbeat so humidity / pump state reach the cloud even if no soil
     // sensor packet arrives.
     if (now - lastLoRaSend >= LORA_HEARTBEAT_MS) loraSendPending = true;
 
     // LoRa TX throttle
-    if (loraSendPending && (now - lastLoRaSend >= LORA_SEND_INTERVAL)) {
+    // (held back while the gateway is pulling the history backlog, see handleGwCmd)
+    if (loraSendPending && (now - lastLoRaSend >= LORA_SEND_INTERVAL) &&
+        (int32_t)(gwSyncUntil - now) <= 0) {
         sendLoRaPacket();
         lastLoRaSend    = millis();   // after the blocking transmit
         loraSendPending = false;
@@ -599,6 +679,7 @@ void setPump(int idx, bool on) {
     digitalWrite(PUMP_CFG[idx].pin, on ? RELAY_ON : RELAY_OFF);
     p.active = on;
     if (on) {
+        histAcc.pump |= (uint8_t)(1u << idx);   // never miss a short run between samples
         p.startedAt = now;
         Serial.printf("[PUMP%d] ON  (moisture %d%% < %d%%, run %lus)\n",
                       idx + 1, sensors[idx + 1].moisture,
@@ -645,7 +726,171 @@ uint8_t pumpFlags() {
         if (pumps[i].active) f |= (1 << i);
     }
     f |= (cfgRev & 0x0F) << 3;            // bits 3-6: applied config revision
+    if (histCount > 0) f |= PF_HIST_PENDING;   // bit 7: unsent offline history
     return f;
+}
+
+// =========================================================================
+//  OFFLINE HISTORY (RAM ring, no clock needed)
+// =========================================================================
+// Raw pointer on purpose (see cfgChecksum note about auto-generated prototypes).
+static uint8_t linkChecksum(const uint8_t *b, size_t n) {
+    uint8_t x = 0xA5;
+    for (size_t i = 0; i < n; i++) x ^= b[i];
+    return x;
+}
+
+void setupHistory() {
+    const uint32_t now = millis();
+    lastGwRx       = now;                       // assume reachable at boot; GW_OFFLINE_MS decides
+    histLastSample = now;
+    histAcc        = {};
+    histAcc.startMs = now;
+    histNextId     = (uint16_t)random(0x10000); // random start: stale acks can't match a new session
+    Serial.printf("[HIST] ring=%u slots x %lus, offline after %lus without gateway downlink\n",
+                  (unsigned)HIST_RING_SLOTS, (unsigned long)(HIST_WINDOW_MS / 1000UL),
+                  (unsigned long)(GW_OFFLINE_MS / 1000UL));
+}
+
+void noteGatewayAlive() {
+    lastGwRx = millis();
+    if (gwOffline) {
+        gwOffline = false;
+        Serial.printf("[HIST] gateway reachable again, %u record(s) to hand over\n",
+                      (unsigned)histCount);
+    }
+}
+
+static void histPush(uint32_t endMs, uint8_t m, uint8_t h, int8_t t, uint8_t pf) {
+    if (histCount >= HIST_RING_SLOTS) {          // full: overwrite the oldest
+        histHead = (histHead + 1) % HIST_RING_SLOTS;
+        histCount--;
+        histDropped++;
+    }
+    uint16_t id = histNextId++;
+    if (id == HIST_NONE_ID) id = histNextId++;
+    HistRec &r = histRing[(histHead + histCount) % HIST_RING_SLOTS];
+    r.endMs = endMs; r.id = id; r.m = m; r.h = h; r.t = t; r.pf = pf;
+    histCount++;
+    Serial.printf("[HIST] stored id=%u M=%u%% H=%u T=%d P=%u (pending=%u dropped=%lu)\n",
+                  (unsigned)id, m, h, (int)t, pf, (unsigned)histCount, (unsigned long)histDropped);
+}
+
+// Drop every record up to and including the one with this id (gateway has it).
+static void histAckThrough(uint16_t id) {
+    for (uint16_t i = 0; i < histCount; i++) {
+        if (histRing[(histHead + i) % HIST_RING_SLOTS].id == id) {
+            const uint16_t n = i + 1;
+            histHead  = (histHead + n) % HIST_RING_SLOTS;
+            histCount = histCount - n;
+            Serial.printf("[HIST] gateway confirmed up to id=%u, %u pending\n",
+                          (unsigned)id, (unsigned)histCount);
+            return;
+        }
+    }
+}
+
+static void histSample() {
+    for (int i = 1; i <= SENSOR_COUNT; i++) {
+        if (sensors[i].received && sensors[i].moisture <= 100) {
+            histAcc.mSum += sensors[i].moisture;
+            histAcc.mCnt++;
+        }
+    }
+    if (humidityPct <= 100) { histAcc.hSum += humidityPct; histAcc.hCnt++; }
+    if (temperatureC != INVALID_TEMPERATURE) { histAcc.tSum += temperatureC; histAcc.tCnt++; }
+    for (int i = 0; i < PUMP_COUNT; i++) {
+        if (pumps[i].active) histAcc.pump |= (uint8_t)(1u << i);
+    }
+}
+
+static void histCloseWindow() {
+    const uint32_t endMs = histAcc.startMs + HIST_WINDOW_MS;   // nominal end, no drift
+
+    if (histAcc.sawOffline && histAcc.mCnt > 0) {
+        const uint8_t m = (uint8_t)((histAcc.mSum + histAcc.mCnt / 2) / histAcc.mCnt);
+        const uint8_t h = histAcc.hCnt
+                        ? (uint8_t)((histAcc.hSum + histAcc.hCnt / 2) / histAcc.hCnt)
+                        : (uint8_t)INVALID_HUMIDITY;
+        int8_t t = INVALID_TEMPERATURE;
+        if (histAcc.tCnt) {
+            const int32_t c = (int32_t)histAcc.tCnt;
+            t = (int8_t)((histAcc.tSum >= 0 ? histAcc.tSum + c / 2 : histAcc.tSum - c / 2) / c);
+        }
+        histPush(endMs, m, h, t, histAcc.pump & 0x07);
+    }
+
+    const bool carry = gwOffline;               // outage continues into the next window
+    histAcc = {};
+    histAcc.startMs   = endMs;
+    histAcc.sawOffline = carry;
+}
+
+void serviceHistory() {
+    const uint32_t now = millis();
+
+    if (!gwOffline && (now - lastGwRx) >= GW_OFFLINE_MS) {
+        gwOffline = true;
+        Serial.println("[HIST] gateway unreachable - keeping 10-min history locally");
+    }
+    if (gwOffline) histAcc.sawOffline = true;
+
+    if (now - histLastSample >= HIST_SAMPLE_MS) {
+        histLastSample = now;
+        histSample();
+    }
+    if (now - histAcc.startMs >= HIST_WINDOW_MS) histCloseWindow();
+}
+
+static void sendHistRecord() {
+    const HistRec r = histRing[histHead];       // oldest first
+    delay(HIST_TX_DELAY_MS);                    // gateway switches TX -> RX
+
+    HistPacket p;
+    p.magic     = HIST_MAGIC;
+    p.id        = r.id;
+    p.ageS      = (millis() - r.endMs + 500UL) / 1000UL;   // computed after the delay
+    p.m         = r.m;
+    p.h         = r.h;
+    p.t         = r.t;
+    p.pf        = r.pf;
+    p.remaining = (uint16_t)(histCount - 1);
+    p.crc       = linkChecksum((const uint8_t *)&p, sizeof(p) - 1);
+
+    femTx();
+    int state = radio.transmit((uint8_t *)&p, sizeof(p));
+    femRx();
+    rxFlag = false;
+    radio.startReceive();
+
+    Serial.printf("[HIST] TX id=%u age=%lus remaining=%u -> %s (%d)\n",
+                  (unsigned)r.id, (unsigned long)p.ageS, (unsigned)(histCount - 1),
+                  state == RADIOLIB_ERR_NONE ? "OK" : "FAILED", state);
+}
+
+void handleGwCmd(const GwCmdPacket &c) {
+    if (c.magic != GW_CMD_MAGIC ||
+        c.crc != linkChecksum((const uint8_t *)&c, sizeof(c) - 1) ||
+        (c.cmd != GW_CMD_ACK && c.cmd != GW_CMD_NEXT)) {
+        Serial.println("[HIST] invalid gateway command ignored");
+        return;
+    }
+    noteGatewayAlive();
+
+    const uint16_t ackId = c.ackId;
+    if (ackId != HIST_NONE_ID) histAckThrough(ackId);
+
+    if (c.cmd == GW_CMD_NEXT) {
+        if (histCount > 0) {
+            gwSyncUntil = millis() + HIST_SYNC_HOLD_MS;   // keep the channel free for the transfer
+            sendHistRecord();
+        } else {
+            gwSyncUntil = 0;
+            loraSendPending = true;                       // tell the gateway the backlog is empty
+        }
+    } else {
+        gwSyncUntil = 0;
+    }
 }
 
 // =========================================================================
@@ -655,14 +900,17 @@ void updateDisplay() {
     display.clearBuffer();
     display.setFont(u8g2_font_6x10_tf);
 
-    char hbuf[16];
-    display.drawStr(0, 10, "Irrigauge v" FW_VERSION);
-    if (humidityPct != INVALID_HUMIDITY) snprintf(hbuf, sizeof(hbuf), " H:%u%%", humidityPct);
-    else                                 snprintf(hbuf, sizeof(hbuf), " H:--%%");
-    display.drawStr(84, 10, hbuf);
-    display.drawHLine(0, 12, 128);
+    display.drawStr(0, 9, "Irrigauge v" FW_VERSION);
 
-    int y = 24;
+    if (temperatureC != INVALID_TEMPERATURE) {
+        char tBuf[12];
+        snprintf(tBuf, sizeof(tBuf), "T:%dC", (int)temperatureC);
+        display.drawStr(128 - 6 * strlen(tBuf), 9, tBuf);
+    }
+
+    display.drawHLine(0, 11, 128);
+
+    int y = 21;
     for (int id = 1; id <= SENSOR_COUNT; id++) {
         char buf[32];
 
@@ -673,25 +921,34 @@ void updateDisplay() {
             snprintf(buf, sizeof(buf), "%3d%%", sensors[id].moisture);
             display.drawStr(24, y, buf);
 
-            if (sensors[id].battery_mv >= 0) {
-                snprintf(buf, sizeof(buf), "%4dmV", sensors[id].battery_mv);
-            } else {
-                snprintf(buf, sizeof(buf), "Seq:%u", sensors[id].seq_num);
-            }
+            if (sensors[id].battery_mv >= 0) snprintf(buf, sizeof(buf), "%4dmV", sensors[id].battery_mv);
+            else                             snprintf(buf, sizeof(buf), "q:%u", sensors[id].seq_num);
             display.drawStr(64, y, buf);
         } else {
             display.drawStr(24, y, "--%");
-            display.drawStr(64, y, "Seq:--");
+            display.drawStr(64, y, "q:--");
         }
-        y += 12;
+
+        if (pumps[id - 1].active) display.drawStr(112, y, "ON");
+        y += 10;
     }
 
-    char pbuf[32];
-    snprintf(pbuf, sizeof(pbuf), "P1:%s P2:%s P3:%s",
-             pumps[0].active ? "ON" : "--",
-             pumps[1].active ? "ON" : "--",
-             pumps[2].active ? "ON" : "--");
-    display.drawStr(0, 60, pbuf);
+    char statusBuf[32];
+    snprintf(statusBuf, sizeof(statusBuf), "GW:%-4s Cfg:%u",
+             gwOffline ? "LOST" : "OK", (unsigned)cfgRev);
+    display.drawStr(0, y, statusBuf);
+    y += 10;
+
+    char queueBuf[32];
+    snprintf(queueBuf, sizeof(queueBuf), "HQ:%u D:%lu RAM",
+             (unsigned)histCount, (unsigned long)histDropped);
+    display.drawStr(0, y, queueBuf);
+
+    if (humidityPct != INVALID_HUMIDITY) {
+        char hBuf[12];
+        snprintf(hBuf, sizeof(hBuf), "H:%u%%", humidityPct);
+        display.drawStr(92, y, hBuf);
+    }
 
     display.sendBuffer();
 }
@@ -728,6 +985,7 @@ void handleConfig(const ConfigPacket &c) {
         Serial.println("[CFG] invalid config packet ignored");
         return;
     }
+    noteGatewayAlive();
     uint8_t  thr  = min<uint8_t>(c.thresholdPct, 100);
     uint16_t durS = constrain((int)c.durationS, CFG_MIN_RUN_S, CFG_MAX_RUN_S);
 
@@ -748,6 +1006,9 @@ void serviceLoraRx() {
     if (len == (int)sizeof(ConfigPacket)) {
         ConfigPacket c;
         if (radio.readData((uint8_t *)&c, sizeof(c)) == RADIOLIB_ERR_NONE) handleConfig(c);
+    } else if (len == (int)sizeof(GwCmdPacket)) {
+        GwCmdPacket g;
+        if (radio.readData((uint8_t *)&g, sizeof(g)) == RADIOLIB_ERR_NONE) handleGwCmd(g);
     } else {
         uint8_t junk[32];
         radio.readData(junk, min(len, (int)sizeof(junk)));
