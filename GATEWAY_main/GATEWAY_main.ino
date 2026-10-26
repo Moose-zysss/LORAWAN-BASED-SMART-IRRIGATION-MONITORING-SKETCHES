@@ -1,3 +1,4 @@
+
 /**
  * @file    Heltec_Firestore_Gateway.ino
  * @brief   LoRa -> Cloud Firestore bridge for Heltec WiFi LoRa 32 V4.3
@@ -60,12 +61,16 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #endif
 #define SERIAL_BAUD         115200
 
-#define LORA_FREQ_MHZ       868.0
+// Philippines (NTC MC 03-05-2007 as amended): non-specific SRD band 868.000-868.600 MHz,
+// 25 mW erp. A 125 kHz signal centred on 868.0 would spill below the band edge, so the
+// carrier sits at 868.3 (occupies 868.2375-868.3625 MHz). Must equal the pump node.
+#define LORA_FREQ_MHZ       868.3
 #define LORA_BW_KHZ         125.0
 #define LORA_SF             12
 #define LORA_CR             8
 #define LORA_SYNC_WORD      0x12
-#define LORA_POWER_DBM      14
+// SX1262 setting; the V4 front-end adds roughly +6 dB. Keep equal to the pump node.
+#define LORA_POWER_DBM      8
 #define LORA_PREAMBLE_LEN   8
 #define LORA_TCXO_VOLTAGE   3.3
 
@@ -148,7 +153,8 @@ SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 #define CFG_MAGIC                0xC7
 #define CFG_TX_DELAY_MS          300UL    // let the pump node switch TX -> RX
 #define CFG_MAX_TRIES            5
-#define CFG_BACKOFF_MS           600000UL
+#define CFG_MIN_GAP_MS           10000UL   // min spacing between config transmissions
+#define CFG_BACKOFF_MS           60000UL   // pause after CFG_MAX_TRIES unanswered tries
 
 // ---- Pump-node offline history backfill (LoRa) ----
 // While this gateway is unreachable the pump node keeps 10-minute averages and
@@ -474,6 +480,7 @@ void tryPollConfig();
 void configOnUplink(uint8_t pumpFlags);
 void sendConfigPacket();
 
+void historySyncService();
 void gwReplyToUplink(uint8_t pumpFlags);
 void historyOnPumpRecord(const HistPacket &r);
 
@@ -497,7 +504,9 @@ static uint8_t  syncBatchLeft = 0;
 static uint32_t syncRetryAt   = 0;
 
 static void femTx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, HIGH); }
-static void femRx() { digitalWrite(FEM_EN, LOW);  digitalWrite(FEM_PA, LOW);  }
+// RX: front-end ENABLED (LNA in the receive path), PA/TX path off. With FEM_EN low the
+// GC1109 is in shutdown and receive sensitivity collapses.
+static void femRx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, LOW);  }
 
 // Takes a raw pointer on purpose: the Arduino builder auto-generates prototypes for
 // static functions and places them ABOVE the ConfigPacket typedef.
@@ -512,6 +521,55 @@ static uint8_t linkChecksum(const uint8_t *b, size_t n) {
     uint8_t x = 0xA5;
     for (size_t i = 0; i < n; i++) x ^= b[i];
     return x;
+}
+
+// ---- non-blocking downlink engine ----
+// A downlink is queued with the delay the pump node needs to switch TX -> RX, then sent
+// with startTransmit() and completed on the DIO1 TX-done interrupt. Nothing waits.
+static uint8_t  gwTxBuf[16];
+static uint8_t  gwTxLen = 0;
+static bool     gwTxPending = false, gwTxBusy = false;
+static uint32_t gwTxDue = 0, gwTxStartedAt = 0, gwTxTimeoutMs = 0;
+
+static void gwTxSchedule(const void *data, size_t len, uint32_t delayMs) {
+    if (len == 0 || len > sizeof(gwTxBuf)) return;
+    memcpy(gwTxBuf, data, len);
+    gwTxLen     = (uint8_t)len;
+    gwTxDue     = millis() + delayMs;
+    gwTxPending = true;
+}
+
+static void gwTxService() {
+    const uint32_t now = millis();
+
+    if (gwTxBusy) {
+        if (loraFlag || (now - gwTxStartedAt) > gwTxTimeoutMs) {
+            const bool timedOut = !loraFlag;
+            loraFlag = false;
+            radio.finishTransmit();
+            femRx();
+            radio.startReceive();
+            gwTxBusy = false;
+            if (timedOut) Serial.println("[LoRa] downlink TX-done interrupt missing - recovered by timeout");
+        }
+        return;
+    }
+
+    // Never start while an uplink is waiting to be read (it would be lost).
+    if (gwTxPending && !loraFlag && (int32_t)(now - gwTxDue) >= 0) {
+        gwTxPending = false;
+        femTx();
+        const int st = radio.startTransmit(gwTxBuf, gwTxLen);
+        if (st != RADIOLIB_ERR_NONE) {
+            femRx();
+            radio.startReceive();
+            Serial.printf("[LoRa] downlink startTransmit failed (%d)\n", st);
+            return;
+        }
+        gwTxBusy        = true;
+        gwTxStartedAt   = now;
+        gwTxTimeoutMs   = (uint32_t)(radio.getTimeOnAir(gwTxLen) / 1000ULL) + 1000UL;
+    }
 }
 
 // =============================== SETUP ===============================
@@ -615,6 +673,7 @@ void loop() {
     tryFlushLive();
     tryFlushHistory();
     tryPollConfig();
+    historySyncService();
     bleService();
     serviceFirestoreVerifyRequest();
     logAuthWait();
@@ -1341,6 +1400,8 @@ void startFirebaseIfReady() {
 
 // =============================== LORA ===============================
 void serviceLora() {
+    gwTxService();                 // start a due downlink / finish a running one
+    if (gwTxBusy) return;          // DIO1 belongs to the running transmit
     if (!loraFlag) return;
     loraFlag = false;
 
@@ -2447,23 +2508,41 @@ static bool historyFetchLastFirebaseW(uint32_t &outW) {
     return true;
 }
 
-// True when a transfer may run: online, Firebase ready, real time known, and the
-// newest Firebase record looked up (once per transfer, then frozen).
-static bool histSyncReady() {
-    if (syncActive) return true;
+// Cheap preconditions for a transfer (no network access here).
+static bool histSyncCanRun() {
     if (syncRetryAt != 0 && (int32_t)(syncRetryAt - millis()) > 0) return false;
     if (firestoreBusy || !isOnline() || !firebaseStarted || !app.ready()) return false;
     if (firestoreCooldownUntil != 0 &&
         (int32_t)(firestoreCooldownUntil - millis()) > 0) return false;
     if (time(nullptr) < (time_t)HISTORY_MIN_EPOCH) return false;
+    return true;
+}
+
+static bool syncFetchWanted = false;
+
+// Called from the LoRa receive path: true only when the Firebase snapshot already
+// exists. Otherwise it just asks loop() to fetch it, so the receive path never waits
+// on the network.
+static bool histSyncReady() {
+    if (syncActive) return true;
+    if (histSyncCanRun()) syncFetchWanted = true;
+    return false;
+}
+
+// Called from loop(): looks up the newest Firebase record once per transfer and
+// freezes it as the validation reference.
+void historySyncService() {
+    if (!syncFetchWanted || syncActive) return;
+    syncFetchWanted = false;
+    if (!histSyncCanRun()) return;
 
     serviceHistoryWindow();
-    if (!hw.active) return false;
+    if (!hw.active) return;
 
     uint32_t lastW = 0;
     if (!historyFetchLastFirebaseW(lastW)) {
         syncRetryAt = millis() + HIST_SYNC_RETRY_MS;
-        return false;
+        return;
     }
     syncLastFbW = lastW;
     // Windows the gateway records itself start here (a skipped partial first window is open to backfill).
@@ -2472,7 +2551,6 @@ static bool histSyncReady() {
     syncRetryAt = 0;
     Serial.printf("[SYNC] transfer start: Firebase newest=%u, accept windows in (%u, %u)\n",
                   (unsigned)syncLastFbW, (unsigned)syncLastFbW, (unsigned)syncLimitW);
-    return true;
 }
 
 static void sendGwCmd(uint8_t cmd, uint16_t ackId) {
@@ -2482,16 +2560,11 @@ static void sendGwCmd(uint8_t cmd, uint16_t ackId) {
     c.ackId = ackId;
     c.crc   = linkChecksum((const uint8_t *)&c, sizeof(c) - 1);
 
-    delay(CFG_TX_DELAY_MS);                  // let the pump node switch TX -> RX
-    femTx();
-    int st = radio.transmit((uint8_t *)&c, sizeof(c));
-    femRx();
-    loraFlag = false;                        // TX-done also raised DIO1
+    gwTxSchedule(&c, sizeof(c), CFG_TX_DELAY_MS);    // pump node needs time to switch TX -> RX
     lastGwAckTx = millis();
 
-    Serial.printf("[SYNC] TX %s ackId=%u -> %s (%d)\n",
-                  cmd == GW_CMD_NEXT ? "NEXT" : "ACK", (unsigned)ackId,
-                  st == RADIOLIB_ERR_NONE ? "OK" : "FAILED", st);
+    Serial.printf("[SYNC] %s queued ackId=%u\n",
+                  cmd == GW_CMD_NEXT ? "NEXT" : "ACK", (unsigned)ackId);
 }
 
 // Called after every regular pump uplink (when no config packet was sent).
@@ -2681,10 +2754,13 @@ void configOnUplink(uint8_t pf) {
 
 void sendConfigPacket() {
     cfgSendDue = false;
-    if (cfgTries >= CFG_MAX_TRIES) {
-        if (millis() - cfgLastTx < CFG_BACKOFF_MS) return;
+    const uint32_t now = millis();
+
+    if (cfgTries >= CFG_MAX_TRIES) {                 // unanswered: pause, then try again
+        if (now - cfgLastTx < CFG_BACKOFF_MS) return;
         cfgTries = 0;
     }
+    if (cfgLastTx != 0 && now - cfgLastTx < CFG_MIN_GAP_MS) return;   // don't burn tries in a burst
 
     ConfigPacket c;
     c.magic = CFG_MAGIC;
@@ -2693,17 +2769,12 @@ void sendConfigPacket() {
     c.durationS = cfgDurationS;
     c.crc = cfgChecksum((const uint8_t *)&c);
 
-    delay(CFG_TX_DELAY_MS);
-    femTx();
-    int st = radio.transmit((uint8_t *)&c, sizeof(c));
-    femRx();
-    loraFlag = false;                        // TX-done also raised DIO1
+    gwTxSchedule(&c, sizeof(c), CFG_TX_DELAY_MS);    // sent by gwTxService() after the delay
     cfgTries++;
-    cfgLastTx = millis();
+    cfgLastTx = now;
 
-    Serial.printf("[CFG] TX rev=%u thr=%u%% dur=%us try=%u -> %s (%d)\n",
-                  c.rev, c.thresholdPct, c.durationS, cfgTries,
-                  st == RADIOLIB_ERR_NONE ? "OK" : "FAILED", st);
+    Serial.printf("[CFG] TX queued rev=%u thr=%u%% dur=%us try=%u/%u\n",
+                  c.rev, c.thresholdPct, c.durationS, cfgTries, (unsigned)CFG_MAX_TRIES);
 }
 
 // -------------------------------------------------------------------------

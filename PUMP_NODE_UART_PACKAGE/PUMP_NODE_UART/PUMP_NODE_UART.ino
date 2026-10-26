@@ -51,12 +51,17 @@
 #define SERIAL_BAUD         115200
 
 // LoRa parameters (must match receiver node)
-#define LORA_FREQ_MHZ       868.0
+// Philippines (NTC MC 03-05-2007 as amended): non-specific SRD band 868.000-868.600 MHz,
+// 25 mW erp. A 125 kHz signal centred on 868.0 would spill below the band edge, so the
+// carrier sits at 868.3 (occupies 868.2375-868.3625 MHz).
+#define LORA_FREQ_MHZ       868.3
 #define LORA_BW_KHZ         125.0
 #define LORA_SF             12
 #define LORA_CR             8
 #define LORA_SYNC_WORD      0x12
-#define LORA_TX_POWER_DBM   22
+// SX1262 setting. The Heltec V4 front-end adds roughly +6 dB (28 dBm at the 22 dBm setting),
+// so 22 radiates ~600 mW. 8 dBm keeps you near the 25 mW erp limit. Measure and adjust.
+#define LORA_TX_POWER_DBM   8
 #define LORA_PREAMBLE_LEN   8
 #define LORA_TCXO_VOLTAGE   3.3
 
@@ -94,7 +99,7 @@ struct Calib { uint16_t dry; uint16_t wet; };
 static const Calib CAL[SENSOR_COUNT + 1] = {
     {    0,    0 },   // index 0 is unused
     { 4095, 1500 },   // Sensor 1
-    { 4095, 700 },   // Sensor 2
+    { 4095, 1200 },   // Sensor 2
     { 4095, 1200 },   // Sensor 3
 };
 // ==========================================================================
@@ -315,10 +320,20 @@ static uint32_t histLastSample = 0;
 static uint32_t lastGwRx = 0;           // last time ANY valid downlink was heard
 static bool     gwOffline = false;
 static uint32_t gwSyncUntil = 0;        // regular uplinks are held back until this time
+
+// ---- non-blocking LoRa transmit ----
+#define TXK_NONE 0
+#define TXK_HIST 1
+static bool     loraTxBusy = false;
+static uint32_t loraTxStartedAt = 0, loraTxTimeoutMs = 0;
+static uint8_t  txPendKind = TXK_NONE;  // downlink answer scheduled for txPendDue
+static uint32_t txPendDue = 0;
 void IRAM_ATTR onLoraDio1() { rxFlag = true; }
 
 static void femTx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, HIGH); }
-static void femRx() { digitalWrite(FEM_EN, LOW);  digitalWrite(FEM_PA, LOW);  }
+// RX: front-end ENABLED (LNA in the receive path), PA/TX path off. With FEM_EN low the
+// GC1109 is in shutdown and the node is nearly deaf - config downlinks never arrive.
+static void femRx() { digitalWrite(FEM_EN, HIGH); digitalWrite(FEM_PA, LOW);  }
 
 // Takes a raw pointer on purpose: the Arduino builder auto-generates prototypes for
 // static functions and places them ABOVE the ConfigPacket typedef.
@@ -338,7 +353,9 @@ void setupDisplay();
 void setupLoRa();
 void updateSensorData(uint8_t id, uint16_t raw, int16_t battery_mv, uint16_t seq);
 void updateDisplay();
-void sendLoRaPacket();
+bool sendLoRaPacket();
+bool loraTxStart(const uint8_t *data, size_t len);
+void loraTxService();
 void setPump(int idx, bool on);
 void servicePumps();
 void serviceBridge();
@@ -405,10 +422,9 @@ void loop() {
         }
     }
 
-    // Read the UART first so pumps act on the newest data. Pumps are serviced
-    // BEFORE the (blocking, ~1.5 s) LoRa transmit so a run end is never delayed
-    // by more than one TX. The 256-byte UART buffer holds everything that
-    // arrives during a transmit.
+    // Read the UART first so pumps act on the newest data. LoRa transmit is
+    // interrupt driven (startTransmit + DIO1), so nothing here ever waits on the radio.
+    loraTxService();              // finish a running transmit / start a scheduled one
     serviceLoraRx();
     serviceBridge();
     servicePumps();
@@ -420,11 +436,13 @@ void loop() {
 
     // LoRa TX throttle
     // (held back while the gateway is pulling the history backlog, see handleGwCmd)
-    if (loraSendPending && (now - lastLoRaSend >= LORA_SEND_INTERVAL) &&
+    if (loraSendPending && !loraTxBusy && txPendKind == TXK_NONE &&
+        (now - lastLoRaSend >= LORA_SEND_INTERVAL) &&
         (int32_t)(gwSyncUntil - now) <= 0) {
-        sendLoRaPacket();
-        lastLoRaSend    = millis();   // after the blocking transmit
-        loraSendPending = false;
+        if (sendLoRaPacket()) {
+            lastLoRaSend    = millis();
+            loraSendPending = false;
+        }
     }
 
     // OLED refresh
@@ -433,7 +451,7 @@ void loop() {
         lastDisplayUpdate = now;
     }
 
-    delay(10);
+    delay(1);   // yield only; all radio work is interrupt driven
 }
 
 // =========================================================================
@@ -634,7 +652,7 @@ void updateSensorData(uint8_t id, uint16_t raw, int16_t battery_mv, uint16_t seq
 // =========================================================================
 //  LoRa TX
 // =========================================================================
-void sendLoRaPacket() {
+bool sendLoRaPacket() {
     LoRaPayload payload;
 
     payload.sensor1_moisture = sensors[1].received ? sensors[1].moisture : INVALID_MOISTURE;
@@ -647,14 +665,10 @@ void sendLoRaPacket() {
     payload.pump_flags       = pumpFlags();
     payload.temperature      = temperatureC;
 
-    femTx();
-    int state = radio.transmit((uint8_t *)&payload, sizeof(payload));
-    femRx();
-    rxFlag = false;
-    radio.startReceive();
+    const bool started = loraTxStart((const uint8_t *)&payload, sizeof(payload));
 
-    if (state == RADIOLIB_ERR_NONE) {
-        Serial.printf("[LoRa] TX OK | S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% T:%dC P:%d%d%d | UART sens=%lu dht=%lu bad=%lu\n",
+    if (started) {
+        Serial.printf("[LoRa] TX | S1:%3d%% S2:%3d%% S3:%3d%% H:%3d%% T:%dC P:%d%d%d | UART sens=%lu dht=%lu bad=%lu\n",
                       payload.sensor1_moisture,
                       payload.sensor2_moisture,
                       payload.sensor3_moisture,
@@ -665,8 +679,9 @@ void sendLoRaPacket() {
                       (unsigned long)bridgeDhtRx,
                       (unsigned long)bridgeBadFrames);
     } else {
-        Serial.printf("[LoRa] TX FAILED (%d)\n", state);
+        Serial.println("[LoRa] TX could not start - will retry");
     }
+    return started;
 }
 
 // =========================================================================
@@ -843,13 +858,13 @@ void serviceHistory() {
 }
 
 static void sendHistRecord() {
+    if (histCount == 0) return;
     const HistRec r = histRing[histHead];       // oldest first
-    delay(HIST_TX_DELAY_MS);                    // gateway switches TX -> RX
 
     HistPacket p;
     p.magic     = HIST_MAGIC;
     p.id        = r.id;
-    p.ageS      = (millis() - r.endMs + 500UL) / 1000UL;   // computed after the delay
+    p.ageS      = (millis() - r.endMs + 500UL) / 1000UL;   // computed at the real TX start
     p.m         = r.m;
     p.h         = r.h;
     p.t         = r.t;
@@ -857,15 +872,52 @@ static void sendHistRecord() {
     p.remaining = (uint16_t)(histCount - 1);
     p.crc       = linkChecksum((const uint8_t *)&p, sizeof(p) - 1);
 
-    femTx();
-    int state = radio.transmit((uint8_t *)&p, sizeof(p));
-    femRx();
-    rxFlag = false;
-    radio.startReceive();
-
-    Serial.printf("[HIST] TX id=%u age=%lus remaining=%u -> %s (%d)\n",
+    const bool ok = loraTxStart((const uint8_t *)&p, sizeof(p));
+    Serial.printf("[HIST] TX id=%u age=%lus remaining=%u -> %s\n",
                   (unsigned)r.id, (unsigned long)p.ageS, (unsigned)(histCount - 1),
-                  state == RADIOLIB_ERR_NONE ? "OK" : "FAILED", state);
+                  ok ? "started" : "FAILED");
+}
+
+// ---- non-blocking transmit engine ----
+bool loraTxStart(const uint8_t *data, size_t len) {
+    if (loraTxBusy) return false;
+    femTx();
+    rxFlag = false;
+    const int st = radio.startTransmit(data, len);
+    if (st != RADIOLIB_ERR_NONE) {
+        femRx();
+        radio.startReceive();
+        Serial.printf("[LoRa] startTransmit failed (%d)\n", st);
+        return false;
+    }
+    loraTxBusy      = true;
+    loraTxStartedAt = millis();
+    loraTxTimeoutMs = (uint32_t)(radio.getTimeOnAir(len) / 1000ULL) + 1000UL;
+    return true;
+}
+
+// Called every loop: completes a transmit on its DIO1 TX-done interrupt (with a
+// safety timeout) and starts a scheduled downlink answer when it is due.
+void loraTxService() {
+    const uint32_t now = millis();
+
+    if (loraTxBusy) {
+        if (rxFlag || (now - loraTxStartedAt) > loraTxTimeoutMs) {
+            const bool timedOut = !rxFlag;
+            rxFlag = false;
+            radio.finishTransmit();
+            femRx();
+            radio.startReceive();
+            loraTxBusy = false;
+            if (timedOut) Serial.println("[LoRa] TX done interrupt missing - recovered by timeout");
+        }
+        return;
+    }
+
+    if (txPendKind == TXK_HIST && !rxFlag && (int32_t)(now - txPendDue) >= 0) {
+        txPendKind = TXK_NONE;
+        sendHistRecord();
+    }
 }
 
 void handleGwCmd(const GwCmdPacket &c) {
@@ -883,7 +935,8 @@ void handleGwCmd(const GwCmdPacket &c) {
     if (c.cmd == GW_CMD_NEXT) {
         if (histCount > 0) {
             gwSyncUntil = millis() + HIST_SYNC_HOLD_MS;   // keep the channel free for the transfer
-            sendHistRecord();
+            txPendKind  = TXK_HIST;                       // answered by loraTxService() after
+            txPendDue   = millis() + HIST_TX_DELAY_MS;    // the gateway has switched to RX
         } else {
             gwSyncUntil = 0;
             loraSendPending = true;                       // tell the gateway the backlog is empty
@@ -929,7 +982,15 @@ void updateDisplay() {
             display.drawStr(64, y, "q:--");
         }
 
-        if (pumps[id - 1].active) display.drawStr(112, y, "ON");
+        if (pumps[id - 1].active) {
+            // Countdown of the remaining run time (seconds), right-aligned.
+            const uint32_t runMs   = PUMP_CFG[id - 1].runMs;
+            const uint32_t elapsed = millis() - pumps[id - 1].startedAt;
+            const uint32_t leftS   = (elapsed >= runMs) ? 0 : (runMs - elapsed + 999UL) / 1000UL;
+            char cd[8];
+            snprintf(cd, sizeof(cd), "%lus", (unsigned long)leftS);
+            display.drawStr(128 - 6 * (int)strlen(cd), y, cd);
+        }
         y += 10;
     }
 
@@ -986,6 +1047,8 @@ void handleConfig(const ConfigPacket &c) {
         return;
     }
     noteGatewayAlive();
+    Serial.printf("[CFG] RX rev=%u thr=%u%% run=%us (stored rev=%u)\n",
+                  c.rev, c.thresholdPct, c.durationS, cfgRev);
     uint8_t  thr  = min<uint8_t>(c.thresholdPct, 100);
     uint16_t durS = constrain((int)c.durationS, CFG_MIN_RUN_S, CFG_MAX_RUN_S);
 
@@ -999,6 +1062,7 @@ void handleConfig(const ConfigPacket &c) {
 }
 
 void serviceLoraRx() {
+    if (loraTxBusy) return;               // DIO1 belongs to the running transmit
     if (!rxFlag) return;
     rxFlag = false;
 
